@@ -1,0 +1,10 @@
+.header-actions{display:flex;align-items:center;gap:10px}
+.header-actions .admin-link{display:inline-flex;align-items:center;min-height:40px;padding:8px 12px;border:1px solid #aebfc1;border-radius:5px;color:#18323a;font-size:14px;font-weight:700;text-decoration:none}
+.header-actions .admin-link:hover{border-color:#087e8b;color:#087e8b;background:#eef5f4}
+.topbar .admin-link{justify-self:end;color:var(--text);border:1px solid var(--line);border-radius:5px;padding:6px 10px;text-decoration:none;font-size:13px;font-weight:700}
+.topbar .admin-link:hover{border-color:var(--cyan);color:var(--cyan);background:#101d1f}
+.admin-link:focus-visible{outline:3px solid rgba(88,217,219,.38);outline-offset:2px}
+.health-message[data-state="registry_unavailable"]{color:#ff9a84}
+.model-config{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:20px;align-items:center;background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:20px}.model-config h2{margin:0 0 5px;font-size:22px}.model-config p{margin:0;color:var(--muted);font-size:14px}.model-fields{display:flex;align-items:end;gap:12px;flex-wrap:wrap;margin-top:14px}.model-fields label{display:grid;gap:5px;color:var(--muted);font-size:12px}.model-fields select{min-width:230px;border:1px solid var(--line);border-radius:5px;background:#151719;color:var(--text);padding:9px;font:inherit}.model-fields span{border:1px solid var(--line);border-radius:4px;padding:9px;color:#d7dcde;font-size:12px;overflow-wrap:anywhere}
+@media(max-width:640px){.model-config{grid-template-columns:1fr}.model-config .health-button{width:100%;min-height:44px}.model-fields select{width:100%;min-width:0}}
+@media(max-width:480px){.header-actions{gap:6px}.header-actions .admin-link{min-height:36px;padding:8px 10px;font-size:13px}}

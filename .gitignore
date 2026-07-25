@@ -1,6 +1,6 @@
-.DS_Store
-.pytest_cache/
+llm_config.json
 __pycache__/
+.pytest_cache/
 .venv/
 venv/
 .postgresql/

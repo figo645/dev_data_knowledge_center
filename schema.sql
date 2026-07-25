@@ -8,6 +8,10 @@ INSERT INTO metric_settings (setting_key, setting_value)
 VALUES ('completed_statuses', '["Done", "任务完成 Done", "Closed", "已完成", "Resolved 问题已修复"]'::jsonb)
 ON CONFLICT (setting_key) DO NOTHING;
 
+INSERT INTO metric_settings (setting_key, setting_value)
+VALUES ('cmmi_target_maturity_level', '{"level": 3}'::jsonb)
+ON CONFLICT (setting_key) DO NOTHING;
+
 CREATE TABLE jira_stories (
     issue_key text PRIMARY KEY,
     summary text,
@@ -155,3 +159,18 @@ BEGIN
     ('defect_completed_count',defect_count),('throughput_per_100_story_points',throughput),
     ('defect_rate_per_100_story_points',defect_rate),('efficiency_score',score),('efficiency_rank',efficiency_rank::numeric)) AS v(key,value);
 END $$;
+
+CREATE TABLE llm_usage_logs (
+    id bigserial PRIMARY KEY, request_id text NOT NULL UNIQUE, feature_code text NOT NULL,
+    entry_point text NOT NULL, model_provider text NOT NULL, model_name text NOT NULL,
+    input_tokens integer NOT NULL DEFAULT 0, output_tokens integer NOT NULL DEFAULT 0,
+    total_tokens integer NOT NULL DEFAULT 0, latency_ms integer NOT NULL DEFAULT 0,
+    status text NOT NULL, metadata jsonb NOT NULL DEFAULT '{}'::jsonb, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX llm_usage_logs_created_idx ON llm_usage_logs (created_at DESC);
+CREATE TABLE agent_workflow_runs (
+    id bigserial PRIMARY KEY, run_id text NOT NULL UNIQUE, workflow_id text NOT NULL, entry_point text NOT NULL,
+    status text NOT NULL, elapsed_ms integer NOT NULL DEFAULT 0, steps jsonb NOT NULL DEFAULT '[]'::jsonb,
+    context jsonb NOT NULL DEFAULT '{}'::jsonb, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX agent_workflow_runs_created_idx ON agent_workflow_runs (created_at DESC);

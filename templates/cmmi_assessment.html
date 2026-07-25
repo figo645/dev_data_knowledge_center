@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CMMI 流程评估 | 星图 Stella</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='comparison.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='admin_navigation.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='theme.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='cmmi_assessment.css') }}"><link rel="stylesheet" href="{{ url_for('static', filename='cmmi_3.css') }}">
+</head>
+<body data-default-theme="dark">
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="主导航"><a class="brand" href="/"><strong class="brand-primary">星图</strong><span class="brand-secondary">Stella <i class="brand-mark" aria-hidden="true">*</i></span></a><nav><a class="nav-item" href="/">交付效能看板</a><a class="nav-item" href="/comparison">横向排名</a><a class="nav-item" href="/sa-rankings">SA 效能排名</a><a class="nav-item" href="/meetings">沟通管理</a><a class="nav-item" href="/knowledge-assets">产出物</a><a class="nav-item" href="/knowledge-graph">知识图谱</a><a class="nav-item active" aria-current="page" href="/cmmi-assessment">CMMI 流程评估</a><a class="nav-item" href="/ai-admin">Stella 管理中心</a></nav></aside>
+    <div class="app-content">
+      <header class="topbar"><span>CMMI 流程评估</span><div class="topbar-actions"><div class="theme-switch" role="group" aria-label="界面主题"><button type="button" data-theme-choice="light">白色</button><button type="button" data-theme-choice="dark">黑暗</button></div><a class="admin-link" href="/ai-admin">Admin</a></div></header>
+      <main>
+        <section class="hero"><p>CMMI 3.0 PRACTICE AREA EVIDENCE REVIEW</p><h1>CMMI 流程评估</h1><div class="hero-controls"><div id="grain-control" class="segment" aria-label="时间粒度"><button data-grain="year">年</button><button data-grain="quarter">季</button><button data-grain="month" class="active">月</button></div><div id="dimension-control" class="segment compact" aria-label="评价层级"><button data-dimension="team" class="active">团队</button><button data-dimension="organization">组织</button><button data-dimension="project">项目集</button></div></div><p id="scope" class="cmmi-scope">加载评价范围</p><p class="cmmi-method-note">采用 CMMI 3.0 Practice Area 证据映射，输出的是可验证的初筛信号，不替代正式评估或能力等级判定。</p></section>
+        <section class="assessment-section input-status-section" aria-label="CMMI 评价数据接入状态"><div class="section-header"><div><p class="section-kicker">EVALUATION INPUTS</p><h2>数据接入状态</h2><p>CMMI 页面只读取证据与生成评估。沟通管理用于团队级过程输入；产出物只作为组织级治理输入。</p></div></div><div class="input-status-grid"><a class="input-status-card" href="/meetings"><span class="input-status-icon" aria-hidden="true">↗</span><div><h3>沟通管理</h3><p>上传会议纪要、沟通、决策、行动项与风险闭环证据。可参与团队、项目集和组织级评价。</p><strong id="communication-input-status">读取中</strong></div><span class="input-status-link">进入数据管理</span></a><a class="input-status-card" href="/knowledge-assets"><span class="input-status-icon" aria-hidden="true">◇</span><div><h3>产出物</h3><p>上传产出物完整性、评审与可追溯性证据。仅参与组织级评价，不进入团队评分。</p><strong id="deliverable-input-status">读取中</strong></div><span class="input-status-link">进入产出物管理</span></a></div></section>
+        <section class="assessment-section"><div class="section-header"><div><p class="section-kicker">PRACTICE AREA EVIDENCE REVIEW</p><h2>AI 与 CMMI 3.0 专家联合初筛</h2><p>快照固定当时的效能、沟通、产出物和知识图谱检索依据；不刷新时保留最近一次评价证据链。</p></div><button id="refresh-cmmi" class="health-button" type="button">刷新 PA 初筛</button></div><div class="period-strip" id="period-strip" aria-label="选择评估周期"></div><div id="cmmi-job-progress" class="job-progress" hidden aria-live="polite"><span id="cmmi-job-phase">队列状态</span><p id="cmmi-job-message">等待任务提交。</p></div><article class="assessment-panel"><div class="assessment-meta"><span id="cmmi-model">默认模型快照</span><span id="cmmi-created">尚无评估快照</span><span id="cmmi-coverage">证据覆盖读取中</span></div><p id="cmmi-status" class="assessment-status" aria-live="polite">正在读取当前范围的最近评估快照…</p><article id="cmmi-content" class="assessment-content">暂无快照。</article></article></section>
+        <section class="assessment-section"><div class="section-header"><div><h2>评价证据范围</h2><p>下列为过程证据量与运行信息，不构成 CMMI 评级、成熟度等级或过程域分数。</p></div></div><div id="metric-summary" class="metric-cards"><article><span>沟通记录</span><strong>--</strong></article><article><span>沟通投入</span><strong>--</strong></article><article><span>过程证据状态</span><strong>--</strong></article><article><span>行动项</span><strong>--</strong></article></div></section>
+      </main>
+    </div>
+  </div>
+  <script src="{{ url_for('static', filename='theme.js') }}"></script><script src="{{ url_for('static', filename='cmmi_assessment.js') }}"></script>
+</body>
+</html>

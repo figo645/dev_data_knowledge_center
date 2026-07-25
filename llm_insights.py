@@ -1,0 +1,161 @@
+"""OpenAI-compatible chart insight adapter with deterministic fallback."""
+import json, os, uuid
+from pathlib import Path
+import time
+from urllib.request import Request, urlopen
+from ai_audit import log_usage, log_workflow
+
+DEFAULT_MODEL = 'qwen3.5:35b'
+SUPPORTED_MODELS = ('qwen3.5:35b', 'gemma4:31b-it-q8_0')
+
+def _config_path():
+    return Path(os.getenv('LLM_CONFIG_PATH', Path(__file__).with_name('llm_config.json')))
+
+def _config():
+    path=_config_path()
+    try:
+        saved=json.loads(path.read_text())
+    except (OSError, ValueError):
+        saved={}
+    return {'api_key': os.getenv('LLM_API_KEY', saved.get('api_key','')).strip(),
+            'base_url': os.getenv('LLM_BASE_URL', saved.get('base_url','https://api.openai.com/v1')).rstrip('/'),
+            'model': os.getenv('LLM_MODEL', saved.get('model',DEFAULT_MODEL)).strip(),
+            'timeout_seconds': int(os.getenv('LLM_TIMEOUT_SECONDS', saved.get('timeout_seconds', 0)))}
+
+def model_settings():
+    config = _config()
+    return {'model': config['model'], 'base_url': config['base_url'], 'available_models': list(SUPPORTED_MODELS), 'managed_by_environment': bool(os.getenv('LLM_MODEL'))}
+
+def update_model(model):
+    if model not in SUPPORTED_MODELS:
+        raise ValueError('不支持的模型。')
+    if os.getenv('LLM_MODEL'):
+        raise ValueError('当前模型由 LLM_MODEL 环境变量管理，不能在页面中修改。')
+    path = _config_path()
+    try:
+        saved = json.loads(path.read_text())
+    except (OSError, ValueError):
+        saved = {}
+    saved['model'] = model
+    path.write_text(json.dumps(saved, ensure_ascii=False, indent=2) + '\n')
+    path.chmod(0o600)
+    return model_settings()
+
+def model_health():
+    """Check the model registry without submitting an inference request."""
+    config = _config()
+    result = {
+        'base_url': config['base_url'],
+        'model': config['model'],
+        'api_key_configured': bool(config['api_key']),
+        'status': 'not_configured' if not config['api_key'] else 'checking',
+        'model_available': None,
+    }
+    if not config['api_key']:
+        return result
+    try:
+        request = Request(
+            config['base_url'] + '/models',
+            headers={'Authorization': 'Bearer ' + config['api_key']},
+            method='GET',
+        )
+        started = time.time()
+        with urlopen(request, timeout=8) as response:
+            payload = json.loads(response.read())
+        models = payload.get('data', []) if isinstance(payload, dict) else []
+        model_ids = {str(item.get('id', '')) for item in models if isinstance(item, dict)}
+        result.update({
+            'status': 'reachable',
+            'latency_ms': round((time.time() - started) * 1000),
+            'model_available': config['model'] in model_ids,
+            'available_models': len(model_ids),
+        })
+    except Exception as error:
+        # Some Open WebUI-compatible deployments expose chat completions but not
+        # a responsive model registry. Do not conflate that with inference health.
+        result.update({'status': 'registry_unavailable', 'message': str(error)[:240]})
+    return result
+
+def _prompt(context):
+    if context.get('assessment_kind') == 'meeting_cmmi':
+        level = context.get('evaluation_level', 'team')
+        if level == 'organization':
+            scope_instruction = ("当前为组织级初筛：仅可基于组织汇总会议治理和组织级产出物证据评价。"
+                "使用 CMMI 3.0 Practice Areas：GOV 治理、MPA 过程资产管理、PCM 过程管理、MPM 绩效与度量管理、PQA 过程与产品质量保证、MRO 风险与机会管理、TS 技术解决方案、VV 验证与确认。团队会议数据仅作为组织层输入，不得归责给个人或单个团队。"
+                "若 deliverable_temporal_notice 非空，产出物是无日期的当前真实基线，只能描述当前状态，不能推断或评分历史月份状态。")
+        else:
+            scope_instruction = ("当前为团队或项目集级初筛：使用 CMMI 3.0 Practice Areas：PLAN 策划、RDM 需求开发与管理、MRO 风险与机会管理、MPM 绩效与度量管理、PQA 过程与产品质量保证、TS 技术解决方案、VV 验证与确认。"
+                "产出物属于组织级证据，不得用于团队成熟度评分；如已上传，只能提示组织层可用。")
+        return ("你同时是 CMMI 过程改进顾问和企业交付 AI 专家。" + scope_instruction + "仅依据下面 JSON 的效能、会议、人工证据和 knowledge_context 检索知识作初筛；knowledge_context 是参考框架，不可虚构未提供的审计证据，"
+                "target_maturity_level 是组织自行设定的改进目标，不是系统的定级结论。围绕每个 process_domains.requirements 说明已覆盖要求、待补要求与可验证动作；只能引用 coverage_percent 作为目标要求证据覆盖率。"
+                "不得把模拟数据当作真实会议纪要，也不得臆测人员责任或未提供的证据。严禁输出 CMMI 等级结论、成熟度级别或能力等级断言，严禁输出平均 CMMI 分数，或把合规率、会议质量等内部指标解释为过程域能力评分。"
+                "若 communication_management_available 或 deliverable_evidence_available 为 false，明确仅按剩余可用数据进行范围受限评价，"
+                "只提出待补充证据，不要给出该项的肯定结论。使用中文输出六个小节：执行摘要；PA 证据矩阵（每项以 PA 代码开头）；"
+                "证据链与覆盖范围；过程风险与机会；管理层验证动作；证据缺口与评价边界。"
+                "每项说明数据覆盖范围，全文不超过 650 个汉字。"
+                +"\nCMMI 初筛指标 JSON："+json.dumps(context,ensure_ascii=False,sort_keys=True))
+    return ("你是交付效能分析师。只根据以下 JSON 指标进行解读，不编造未提供的事实或根因。"
+            "使用简洁中文输出四段：现状；对比；可验证假设；下一步核查。总字数不超过 350 个汉字。"
+            +"\n指标 JSON："+json.dumps(context,ensure_ascii=False,sort_keys=True))
+
+def analyze(context):
+    config=_config(); key=config['api_key']; base=config['base_url']; model=config['model']
+    request_id='llm_'+uuid.uuid4().hex
+    prompt=_prompt(context)
+    started=time.time()
+    if key:
+        try:
+            body=json.dumps({'model':model,'messages':[{'role':'system','content':'你是严谨、可审计的交付效能分析助手。'},{'role':'user','content':prompt}],'temperature':0.1,'stream':False,'max_tokens':320}).encode()
+            req=Request(base+'/chat/completions',data=body,headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'},method='POST')
+            timeout_seconds = config['timeout_seconds']
+            # Zero means wait for the model to finish; do not mistake long inference for failure.
+            with urlopen(req, timeout=timeout_seconds or None) as response: payload=json.loads(response.read())
+            text=payload['choices'][0]['message']['content']; elapsed=(time.time()-started)*1000
+            log_usage('chart_insight','open_webui',model,prompt,text,elapsed,'success',request_id=request_id);log_workflow(context,'success',elapsed,'open_webui')
+            return {'mode':'llm','text':text,'request_id':request_id}
+        except Exception as error:
+            fallback=_fallback(context); elapsed=(time.time()-started)*1000;log_usage('chart_insight','open_webui',model,prompt,fallback['text'],elapsed,'fallback',request_id=request_id);log_workflow(context,'fallback',elapsed,'open_webui');fallback.update({'request_id':request_id,'warning':'模型调用失败，已切换至规则解读：'+str(error)}); return fallback
+    fallback=_fallback(context);log_usage('chart_insight','rule','',prompt,fallback['text'],0,'fallback',request_id=request_id);log_workflow(context,'fallback',0,'rule');fallback['request_id']=request_id;return fallback
+
+def analyze_stream(context):
+    """Yield public SSE events while retaining one fixed model protocol and audit path."""
+    config=_config(); key=config['api_key']; base=config['base_url']; model=config['model']
+    request_id='llm_'+uuid.uuid4().hex; prompt=_prompt(context); started=time.time(); parts=[]
+    yield {'event':'meta','data':{'request_id':request_id,'provider':'open_webui','model':model,'status':'started'}}
+    if not key:
+        fallback=_fallback(context); log_usage('chart_insight','rule','',prompt,fallback['text'],0,'fallback',request_id=request_id); log_workflow(context,'fallback',0,'rule')
+        yield {'event':'complete','data':{'status':'fallback','provider':'rule_based_fallback','request_id':request_id,'analysis':fallback['text'],'warning':fallback['warning']}}
+        return
+    try:
+        body=json.dumps({'model':model,'messages':[{'role':'system','content':'你是严谨、可审计的交付效能分析助手。'},{'role':'user','content':prompt}],'temperature':0.1,'stream':True,'max_tokens':320}).encode()
+        req=Request(base+'/chat/completions',data=body,headers={'Authorization':'Bearer '+key,'Content-Type':'application/json','Accept':'text/event-stream'},method='POST')
+        with urlopen(req, timeout=config['timeout_seconds'] or None) as response:
+            for raw_line in response:
+                line=raw_line.decode('utf-8', errors='replace').strip()
+                if not line.startswith('data:'): continue
+                encoded=line[5:].strip()
+                if encoded=='[DONE]': break
+                chunk=json.loads(encoded)
+                delta=((chunk.get('choices') or [{}])[0].get('delta') or {}).get('content')
+                if delta:
+                    parts.append(delta)
+                    yield {'event':'delta','data':{'text':delta}}
+        text=''.join(parts).strip()
+        if not text: raise ValueError('模型流未包含可展示内容')
+        elapsed=(time.time()-started)*1000
+        log_usage('chart_insight','open_webui',model,prompt,text,elapsed,'success',request_id=request_id); log_workflow(context,'success',elapsed,'open_webui')
+        yield {'event':'complete','data':{'status':'completed','provider':'open_webui','request_id':request_id,'analysis':text}}
+    except Exception as error:
+        fallback=_fallback(context); elapsed=(time.time()-started)*1000
+        log_usage('chart_insight','open_webui',model,prompt,fallback['text'],elapsed,'fallback',request_id=request_id); log_workflow(context,'fallback',elapsed,'open_webui')
+        yield {'event':'complete','data':{'status':'fallback','provider':'rule_based_fallback','request_id':request_id,'analysis':fallback['text'],'warning':'模型调用失败，已切换至规则解读：'+str(error)}}
+
+def _fallback(c):
+    if c.get('meeting_count') is not None:
+        name=c.get('entity_name') or c.get('title','当前会议图表')
+        return {'mode':'fallback','text':f"证据摘要：{name} 在 {c.get('period','当前范围')} 已纳入 {c.get('meeting_count')} 条会议治理记录与 {c.get('meeting_hours')} 小时沟通投入。该信息仅用于识别过程证据覆盖、行动项闭环和风险升级的验证重点，不构成 CMMI 等级、成熟度或过程域能力评分。建议优先抽样核查行动项关闭证据、会议类型配置与跨团队风险升级记录。",'warning':'未配置 LLM_API_KEY，当前为规则解读。'}
+    t=float(c.get('throughput') or 0); d=float(c.get('defects') or 0); rank=c.get('rank'); name=c.get('entity_name') or c.get('title','当前图表')
+    text=f"现状：{name} 的百人天吞吐量为 {t:.2f}，百人天缺陷率为 {d:.2f}。"
+    if rank: text+=f" 当前综合排名为第 {rank}。"
+    text+=" 建议先核查完成故事点规模、缺陷关闭状态和团队人员/团队映射变化；指标仅反映结果，不能单独证明根因。"
+    return {'mode':'fallback','text':text,'warning':'未配置 LLM_API_KEY，当前为规则解读。'}

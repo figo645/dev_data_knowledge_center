@@ -1,22 +1,294 @@
 import csv
+import io
 import json
 import os
 import subprocess
+import threading
+import uuid
+from queue import Queue
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
-from flask import Flask, jsonify, render_template, request
+import pandas as pd
+from flask import Flask, Response, jsonify, render_template, request, send_file, stream_with_context
+from llm_insights import analyze, analyze_stream, model_health, model_settings, update_model
+from knowledge_graph import make_document, row_vector, score, seed_documents, vectorize
 
 app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 15 * 1024 * 1024
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://127.0.0.1:55432/jira_delivery_metrics")
 PSQL = os.getenv("PSQL_BIN", "/opt/homebrew/bin/psql")
 GRAINS = {"month": "月度", "week": "周度", "quarter": "季度", "year": "年度", "sprint": "Sprint"}
 DIMENSIONS = {"all": "全部", "team": "交付团队", "project": "项目集"}
+CMMI_TARGET_SETTING = 'cmmi_target_maturity_level'
+CMMI_JOB_QUEUE = Queue()
+CMMI_QUEUE_LOCK = threading.Lock()
+CMMI_WORKER_STARTED = False
 
 def sql_lit(value):
     return "'" + str(value).replace("'", "''") + "'"
 
+def cmmi_target_level():
+    """Return the organization-selected target; this is a planning target, not a rating."""
+    rows = query(f"SELECT setting_value FROM metric_settings WHERE setting_key={sql_lit(CMMI_TARGET_SETTING)}")
+    if not rows:
+        return 3
+    value = rows[0].get('setting_value')
+    try:
+        value = json.loads(value) if isinstance(value, str) else value
+        value = int(value.get('level') if isinstance(value, dict) else value)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return 3
+    return value if value in {3, 4, 5} else 3
+
 def query(sql):
     result = subprocess.run([PSQL, DATABASE_URL, "--csv", "-v", "ON_ERROR_STOP=1", "-c", sql], text=True, capture_output=True, check=True)
     return list(csv.DictReader(result.stdout.splitlines())) if result.stdout else []
+
+EVIDENCE_COLUMNS = {
+    'communication': ['日期', '组织', '交付团队', '项目集', '架构师', '沟通类型', '干系人', '议题', '决策或行动项', '行动项状态', '风险等级', '证据链接'],
+    'deliverable': ['日期', '组织', '交付团队', '项目集', '架构师', '产出物类型', '产出物名称', '版本', '责任人', '评审状态', '完整性评分', '可追溯性评分', '证据链接'],
+}
+WORKFORCE_IMPORT_COLUMNS = ['员工编号', '姓名', '岗位', '生效月份', '交付团队', '项目集', '人员状态', '变动类型', 'FTE', '账户动作', '账户编号', '账户名称', '账户类型', '账户状态']
+WORKFORCE_IMPORT_REQUIRED = ['员工编号', '生效月份', '交付团队', '人员状态']
+
+def normalize_cell(value):
+    if value is None or pd.isna(value): return None
+    value = str(value).strip()
+    return value or None
+
+def evidence_rows_from_upload(evidence_type, file):
+    filename = file.filename or ''
+    extension = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
+    if extension not in {'xlsx', 'xls', 'csv'}:
+        raise ValueError('仅支持 .xlsx、.xls 或 .csv 文件。')
+    content = file.read()
+    if not content: raise ValueError('上传文件为空。')
+    try:
+        if extension == 'csv':
+            frame = pd.read_csv(io.BytesIO(content), dtype=object)
+        else:
+            frame = pd.read_excel(io.BytesIO(content), dtype=object)
+    except Exception as error:
+        raise ValueError(f'无法解析表格：{str(error)[:160]}') from error
+    frame.columns = [str(column).strip() for column in frame.columns]
+    required = EVIDENCE_COLUMNS[evidence_type]
+    missing = [column for column in required if column not in frame.columns]
+    if missing: raise ValueError('缺少必填列：' + '、'.join(missing))
+    rows = []
+    for index, source in frame[required].iterrows():
+        item = {column: normalize_cell(source[column]) for column in required}
+        if not any(item.values()): continue
+        raw_date = item['日期']
+        parsed = pd.to_datetime(raw_date, errors='coerce')
+        if pd.isna(parsed): raise ValueError(f'第 {index + 2} 行的“日期”无效。')
+        if not item['交付团队'] and not item['项目集'] and not item['架构师']:
+            raise ValueError(f'第 {index + 2} 行至少填写交付团队、项目集或架构师之一。')
+        item['日期'] = parsed.date()
+        for score in ('完整性评分', '可追溯性评分'):
+            if score in item and item[score] is not None:
+                try: item[score] = float(item[score])
+                except (TypeError, ValueError) as error: raise ValueError(f'第 {index + 2} 行的“{score}”必须为 0 至 5 的数值。') from error
+                if not 0 <= item[score] <= 5: raise ValueError(f'第 {index + 2} 行的“{score}”必须介于 0 和 5。')
+        rows.append(item)
+    if not rows: raise ValueError('未发现可导入的有效数据行。')
+    return rows, filename, required
+
+
+def workforce_rows_from_upload(file):
+    filename = file.filename or ''
+    extension = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
+    if extension not in {'xlsx', 'xls', 'csv'}:
+        raise ValueError('仅支持 .xlsx、.xls 或 .csv 文件。')
+    content = file.read()
+    if not content: raise ValueError('上传文件为空。')
+    try:
+        if extension == 'csv':
+            frame = pd.read_csv(io.BytesIO(content), dtype=object)
+        else:
+            sheets = pd.read_excel(io.BytesIO(content), sheet_name=None, dtype=object)
+            frame = sheets.get('员工账户导入')
+            if frame is None:
+                frame = next((item for item in sheets.values() if set(WORKFORCE_IMPORT_REQUIRED).issubset({str(column).strip() for column in item.columns})), None)
+            if frame is None: frame = next(iter(sheets.values()))
+    except Exception as error:
+        raise ValueError(f'无法解析表格：{str(error)[:160]}') from error
+    frame.columns = [str(column).strip() for column in frame.columns]
+    missing = [column for column in WORKFORCE_IMPORT_REQUIRED if column not in frame.columns]
+    if missing: raise ValueError('缺少必填列：' + '、'.join(missing))
+    if len(frame) > 1000: raise ValueError('单次最多导入 1000 行。')
+    rows = []
+    for index, source in frame.iterrows():
+        row = {column: normalize_cell(source[column]) if column in frame.columns else None for column in WORKFORCE_IMPORT_COLUMNS}
+        if not any(row.values()): continue
+        required_missing = [column for column in WORKFORCE_IMPORT_REQUIRED if not row[column]]
+        if required_missing: raise ValueError(f'第 {index + 2} 行缺少：' + '、'.join(required_missing))
+        parsed_month = pd.to_datetime(row['生效月份'], errors='coerce')
+        if pd.isna(parsed_month): raise ValueError(f'第 {index + 2} 行的“生效月份”无效。')
+        row['生效月份'] = parsed_month.to_period('M').to_timestamp().date()
+        status = row['人员状态'].lower()
+        if status not in {'active', 'left', '在岗', '离职'}: raise ValueError(f'第 {index + 2} 行的“人员状态”仅支持 在岗、离职、active 或 left。')
+        row['人员状态'] = 'active' if status in {'active', '在岗'} else 'left'
+        row['变动类型'] = {'入职':'hire', '转入':'transfer_in', '转出':'transfer_out', '离职':'leave', '稳定':'stable'}.get(row['变动类型'], row['变动类型'] or 'stable')
+        if row['变动类型'] not in {'stable', 'hire', 'transfer_in', 'transfer_out', 'leave'}:
+            raise ValueError(f'第 {index + 2} 行的“变动类型”无效。')
+        try: row['FTE'] = float(row['FTE']) if row['FTE'] is not None else 1.0
+        except (TypeError, ValueError) as error: raise ValueError(f'第 {index + 2} 行的 FTE 必须是 0 至 1 的数值。') from error
+        if not 0 < row['FTE'] <= 1: raise ValueError(f'第 {index + 2} 行的 FTE 必须介于 0 和 1。')
+        if row['账户动作'] and row['账户动作'] not in {'新增', '更新', '停用'}:
+            raise ValueError(f'第 {index + 2} 行的“账户动作”仅支持 新增、更新 或 停用。')
+        rows.append(row)
+    if not rows: raise ValueError('未发现可导入的有效数据行。')
+    return rows, filename
+
+
+def persist_workforce_import(rows, filename):
+    batch_id = 'workforce_' + uuid.uuid4().hex
+    people = {row['employee_id']: row for row in query('SELECT employee_id,display_name,role_name,employment_start,employment_end FROM workforce_people')}
+    assignments = {(row['employee_id'], row['effective_month']): row for row in query('SELECT employee_id,effective_month,delivery_team,project,employment_status,change_type,fte FROM workforce_assignments')}
+    accounts = {row['account_id']: row for row in query('SELECT account_id,employee_id,account_name,account_type,account_status,created_at,deactivated_at FROM workforce_accounts')}
+    statements, logs = [], []
+    inserted = updated = skipped = 0
+
+    def log(employee_id, entity_type, action_type, field_name=None, before=None, after=None, month=None):
+        logs.append((employee_id, entity_type, action_type, field_name, before, after, month))
+
+    for row in rows:
+        employee_id, month = row['员工编号'], row['生效月份']
+        person = people.get(employee_id)
+        if not person:
+            statements.append(f"INSERT INTO workforce_people (employee_id,display_name,role_name,employment_start,employment_end,source_kind) VALUES ({sql_lit(employee_id)},{sql_lit(row['姓名'] or employee_id)},{sql_lit(row['岗位'] or '未设置岗位')},{sql_lit(month)},{'NULL' if row['人员状态']=='active' else sql_lit(month)},'user_upload')")
+            people[employee_id] = {'employee_id':employee_id, 'display_name':row['姓名'] or employee_id, 'role_name':row['岗位'] or '未设置岗位', 'employment_start':str(month), 'employment_end':None}
+            log(employee_id, 'person', 'created', '员工', None, row['姓名'] or employee_id, month); inserted += 1
+        else:
+            updates = {'display_name': row['姓名'], 'role_name': row['岗位']}
+            changed = False
+            for field, value in updates.items():
+                if value and str(person.get(field) or '') != value:
+                    statements.append(f"UPDATE workforce_people SET {field}={sql_lit(value)},source_kind='user_upload' WHERE employee_id={sql_lit(employee_id)}")
+                    log(employee_id, 'person', 'updated', field, person.get(field), value, month); person[field] = value; changed = True
+            if changed: updated += 1
+        assignment_key = (employee_id, str(month))
+        assignment = assignments.get(assignment_key)
+        desired = {'delivery_team':row['交付团队'], 'project':row['项目集'], 'employment_status':row['人员状态'], 'change_type':row['变动类型'], 'fte':str(row['FTE'])}
+        if not assignment:
+            statements.append(f"INSERT INTO workforce_assignments (employee_id,effective_month,delivery_team,project,employment_status,change_type,fte) VALUES ({sql_lit(employee_id)},{sql_lit(month)},{sql_lit(desired['delivery_team'])},{sql_lit(desired['project']) if desired['project'] else 'NULL'},{sql_lit(desired['employment_status'])},{sql_lit(desired['change_type'])},{row['FTE']})")
+            assignments[assignment_key] = {**desired, 'employee_id':employee_id, 'effective_month':str(month)}
+            log(employee_id, 'assignment', 'created', '月度快照', None, desired['delivery_team'], month); inserted += 1
+        else:
+            changed_fields = [field for field, value in desired.items() if str(assignment.get(field) or '') != str(value or '')]
+            if changed_fields:
+                sets = ','.join(f"{field}={sql_lit(desired[field]) if desired[field] is not None else 'NULL'}" for field in changed_fields)
+                statements.append(f"UPDATE workforce_assignments SET {sets} WHERE employee_id={sql_lit(employee_id)} AND effective_month={sql_lit(month)}")
+                for field in changed_fields: log(employee_id, 'assignment', 'updated', field, assignment.get(field), desired[field], month)
+                assignment.update(desired); updated += 1
+        if row['账户动作']:
+            account_id = row['账户编号'] or f"UPL-{employee_id}-{(row['账户类型'] or '账号').upper()}"
+            account = accounts.get(account_id)
+            account_status = 'disabled' if row['账户动作'] == '停用' else (row['账户状态'] or 'active')
+            if not account:
+                statements.append(f"INSERT INTO workforce_accounts (account_id,employee_id,account_name,account_type,account_status,created_at,deactivated_at,source_kind) VALUES ({sql_lit(account_id)},{sql_lit(employee_id)},{sql_lit(row['账户名称'] or account_id)},{sql_lit(row['账户类型'] or '企业账号')},{sql_lit(account_status)},{sql_lit(month)},{sql_lit(month) if account_status=='disabled' else 'NULL'},'user_upload')")
+                accounts[account_id] = {'account_id':account_id, 'employee_id':employee_id, 'account_name':row['账户名称'] or account_id, 'account_type':row['账户类型'] or '企业账号', 'account_status':account_status}
+                log(employee_id, 'account', 'created' if account_status != 'disabled' else 'disabled', 'account_status', None, account_status, month); inserted += 1
+            else:
+                account_updates = {'account_name':row['账户名称'] or account.get('account_name'), 'account_type':row['账户类型'] or account.get('account_type'), 'account_status':account_status}
+                changed_fields = [field for field, value in account_updates.items() if str(account.get(field) or '') != str(value or '')]
+                if changed_fields:
+                    sets = ','.join(f"{field}={sql_lit(account_updates[field])}" for field in changed_fields)
+                    sets += f",deactivated_at={'NULL' if account_status!='disabled' else sql_lit(month)},source_kind='user_upload'"
+                    statements.append(f"UPDATE workforce_accounts SET {sets} WHERE account_id={sql_lit(account_id)}")
+                    for field in changed_fields:
+                        action = 'disabled' if field == 'account_status' and account_status == 'disabled' else 'updated'
+                        log(employee_id, 'account', action, field, account.get(field), account_updates[field], month)
+                    account.update(account_updates); updated += 1
+        if not logs or logs[-1][0] != employee_id: skipped += 1
+    log_values = ','.join('(' + ','.join([sql_lit(batch_id), sql_lit(item[0]), sql_lit(item[1]), sql_lit(item[2]), sql_lit(item[3]) if item[3] else 'NULL', sql_lit(item[4]) if item[4] is not None else 'NULL', sql_lit(item[5]) if item[5] is not None else 'NULL', sql_lit(item[6]) if item[6] else 'NULL']) + ')' for item in logs)
+    statements.insert(0, f"INSERT INTO workforce_import_batches (batch_id,source_filename,row_count,inserted_count,updated_count,skipped_count,source_kind,note) VALUES ({sql_lit(batch_id)},{sql_lit(filename)},{len(rows)},{inserted},{updated},{skipped},'user_upload','Excel 增量导入')")
+    if log_values: statements.append(f"INSERT INTO workforce_update_logs (batch_id,employee_id,entity_type,action_type,field_name,before_value,after_value,effective_month) VALUES {log_values}")
+    query('BEGIN;' + ';'.join(statements) + ';COMMIT;')
+    return {'batch_id':batch_id, 'row_count':len(rows), 'inserted_count':inserted, 'updated_count':updated, 'skipped_count':skipped}
+
+def persist_evidence(evidence_type, rows, filename, columns):
+    upload_id = 'evidence_' + uuid.uuid4().hex
+    if evidence_type == 'communication':
+        db_columns = ['upload_id', 'evidence_date', 'organization', 'delivery_team', 'project', 'architect', 'communication_type', 'stakeholder', 'topic', 'decision_or_action', 'action_status', 'risk_level', 'evidence_link']
+        source_columns = ['日期', '组织', '交付团队', '项目集', '架构师', '沟通类型', '干系人', '议题', '决策或行动项', '行动项状态', '风险等级', '证据链接']
+        table = 'cmmi_communication_evidence'
+    else:
+        db_columns = ['upload_id', 'evidence_date', 'organization', 'delivery_team', 'project', 'architect', 'artifact_type', 'artifact_name', 'version', 'owner_name', 'review_status', 'completeness_score', 'traceability_score', 'evidence_link']
+        source_columns = ['日期', '组织', '交付团队', '项目集', '架构师', '产出物类型', '产出物名称', '版本', '责任人', '评审状态', '完整性评分', '可追溯性评分', '证据链接']
+        table = 'cmmi_deliverable_evidence'
+    values = []
+    for row in rows:
+        fields = [sql_lit(upload_id)] + [sql_lit(row[column].isoformat() if column == '日期' else row[column]) if row[column] is not None else 'NULL' for column in source_columns]
+        values.append('(' + ', '.join(fields) + ')')
+    query(f"""BEGIN;
+      INSERT INTO cmmi_evidence_uploads (upload_id, evidence_type, source_filename, row_count, columns)
+      VALUES ({sql_lit(upload_id)}, {sql_lit(evidence_type)}, {sql_lit(filename)}, {len(rows)}, {sql_lit(json.dumps(columns, ensure_ascii=False))}::jsonb);
+      INSERT INTO {table} ({', '.join(db_columns)}) VALUES {', '.join(values)};
+      COMMIT;""")
+    return upload_id
+
+def save_knowledge_documents(documents, replace_sources=()):
+    if not documents: return 0
+    deletions = ''.join(f"DELETE FROM knowledge_documents WHERE source_type={sql_lit(source)};" for source in replace_sources)
+    values = []
+    for document in documents:
+        values.append('(' + ','.join([
+            sql_lit(document['knowledge_id']), sql_lit(document['source_type']), sql_lit(document['title']),
+            sql_lit(document['content']), sql_lit(document.get('source_ref') or ''),
+            sql_lit(json.dumps(document.get('metadata') or {}, ensure_ascii=False)) + '::jsonb',
+            sql_lit(json.dumps(vectorize(document['content']), ensure_ascii=False)) + '::jsonb']) + ')')
+    edge_values = []
+    for document in documents:
+        label = str((document.get('metadata') or {}).get('category') or document['source_type'])
+        edge_values.append(f"({sql_lit(document['knowledge_id'])},{sql_lit(label)},'来自',1)")
+    query(f"""BEGIN; {deletions}
+      INSERT INTO knowledge_documents (knowledge_id,source_type,title,content,source_ref,metadata,vector_json) VALUES {','.join(values)};
+      INSERT INTO knowledge_graph_edges (from_knowledge_id,to_label,relation_type,weight) VALUES {','.join(edge_values)}
+        ON CONFLICT (from_knowledge_id,to_label,relation_type) DO UPDATE SET weight=EXCLUDED.weight;
+      COMMIT;""")
+    return len(documents)
+
+def sync_system_knowledge():
+    documents = seed_documents()
+    for row in query("""SELECT artifact_name,artifact_type,project,version,review_status,completeness_score,traceability_score,evidence_link
+                         FROM cmmi_deliverable_evidence ORDER BY artifact_name LIMIT 200"""):
+        documents.append(make_document('knowledge_asset', row.get('artifact_name'),
+            f"产出物类型：{row.get('artifact_type')}；项目：{row.get('project')}；版本：{row.get('version')}；评审：{row.get('review_status')}；完整性：{row.get('completeness_score')}；可追溯性：{row.get('traceability_score')}",
+            {'category':'组织产出物'}, row.get('evidence_link')))
+    for row in query("""SELECT occurred_at::date AS occurred_at,delivery_team,project,meeting_type,title,quality_score,cmmi_score,action_item_count
+                         FROM meeting_records ORDER BY occurred_at DESC LIMIT 500"""):
+        documents.append(make_document('communication', row.get('title'),
+            f"日期：{row.get('occurred_at')}；团队：{row.get('delivery_team')}；项目：{row.get('project')}；沟通类型：{row.get('meeting_type')}；质量：{row.get('quality_score')}；CMMI：{row.get('cmmi_score')}；行动项：{row.get('action_item_count')}",
+            {'category':'沟通管理', 'team':row.get('delivery_team'), 'project':row.get('project')}, 'meeting_record'))
+    for row in query("""SELECT period_label,
+          max(metric_value) FILTER (WHERE metric_key='throughput_per_100_story_points') AS throughput,
+          max(metric_value) FILTER (WHERE metric_key='defect_rate_per_100_story_points') AS defects,
+          max(metric_value) FILTER (WHERE metric_key='delivery_completed_story_points') AS points
+        FROM metric_eav WHERE time_grain='month' AND dimension_type='all' GROUP BY period_label ORDER BY period_label"""):
+        documents.append(make_document('delivery_efficiency', f"{row.get('period_label')} 研发效能",
+            f"月份：{row.get('period_label')}；百人天吞吐量：{row.get('throughput')}；百人天缺陷率：{row.get('defects')}；完成故事点：{row.get('points')}",
+            {'category':'研发效能数据', 'period':row.get('period_label')}, 'metric_eav'))
+    return save_knowledge_documents(documents, ('cmmi3_professional','knowledge_asset','communication','delivery_efficiency'))
+
+def retrieve_knowledge(query_text, limit=6):
+    try:
+        vector = vectorize(query_text)
+        rows = query("SELECT knowledge_id,source_type,title,content,source_ref,metadata,vector_json FROM knowledge_documents ORDER BY updated_at DESC LIMIT 1200")
+        ranked = sorted(((score(vector, row_vector(row)), row) for row in rows), key=lambda item: item[0], reverse=True)
+        selected, used_sources = [], set()
+        # CMMI assessments need both the normative frame and organization evidence.
+        for value, row in ranked:
+            if value > 0 and row.get('source_type') not in used_sources:
+                selected.append((value, row)); used_sources.add(row.get('source_type'))
+        selected.sort(key=lambda item: (item[1].get('source_type') != 'cmmi3_professional', -item[0]))
+        if len(selected) < limit:
+            selected_ids = {row['knowledge_id'] for _, row in selected}
+            selected.extend((value, row) for value, row in ranked if value > 0 and row['knowledge_id'] not in selected_ids)
+        return [{key:row.get(key) for key in ('knowledge_id','source_type','title','content','source_ref','metadata')} for _,row in selected[:limit]]
+    except Exception:
+        return []
 
 def selection():
     grain = request.args.get("grain", "month")
@@ -40,6 +312,331 @@ def comparison():
 @app.get("/sa-rankings")
 def sa_rankings():
     return render_template("sa_rankings.html")
+
+@app.get("/meetings")
+def meetings():
+    return render_template("meetings.html")
+
+@app.get('/knowledge-assets')
+def knowledge_assets():
+    return render_template('knowledge_assets.html')
+
+@app.get('/workforce')
+def workforce():
+    return render_template('workforce.html')
+
+@app.get('/knowledge-graph')
+def knowledge_graph():
+    return render_template('knowledge_graph.html')
+
+@app.post('/api/knowledge-graph/sync')
+def sync_knowledge_graph():
+    try:
+        return jsonify({'count':sync_system_knowledge(), 'message':'已从 CMMI 专业知识、产出物、沟通管理和研发效能数据刷新知识图谱。'})
+    except Exception as error:
+        app.logger.exception('knowledge graph sync failed')
+        return jsonify({'error':f'知识图谱同步失败：{str(error)[:160]}'}), 500
+
+@app.get('/api/knowledge-graph')
+def knowledge_graph_data():
+    source = request.args.get('source', '').strip()
+    where = f"WHERE source_type={sql_lit(source)}" if source else ''
+    try:
+        summary = query(f"SELECT source_type,count(*) AS count FROM knowledge_documents {where} GROUP BY source_type ORDER BY source_type")
+        documents = query(f"SELECT knowledge_id,source_type,title,content,source_ref,metadata,updated_at FROM knowledge_documents {where} ORDER BY updated_at DESC LIMIT 160")
+        edges = query("""SELECT e.from_knowledge_id,e.to_label,e.relation_type,d.source_type,d.title
+                         FROM knowledge_graph_edges e JOIN knowledge_documents d ON d.knowledge_id=e.from_knowledge_id
+                         ORDER BY e.edge_id DESC LIMIT 400""")
+    except Exception as error:
+        return jsonify({'error':'知识库尚未初始化，请先同步。', 'detail':str(error)[:120]}), 503
+    nodes = [{'id':f"source:{row['source_type']}", 'name':row['source_type'], 'category':0, 'symbolSize':42} for row in summary]
+    nodes += [{'id':row['knowledge_id'], 'name':row['title'][:28], 'category':1, 'symbolSize':14, 'source_type':row['source_type']} for row in documents]
+    links = [{'source':row['from_knowledge_id'], 'target':f"source:{row['source_type']}", 'name':row['relation_type']} for row in edges]
+    return jsonify({'summary':summary, 'documents':documents, 'graph':{'nodes':nodes, 'links':links}})
+
+def knowledge_content_from_file(file):
+    name = file.filename or 'uploaded-file'
+    extension = name.rsplit('.', 1)[-1].lower() if '.' in name else ''
+    content = file.read()
+    if not content: raise ValueError('上传文件为空。')
+    if extension in {'csv'}:
+        return name, pd.read_csv(io.BytesIO(content), dtype=str).fillna('').to_csv(index=False)
+    if extension in {'xlsx','xls'}:
+        sheets = pd.read_excel(io.BytesIO(content), sheet_name=None, dtype=str)
+        return name, '\n'.join(f"工作表：{sheet}\n{frame.fillna('').to_csv(index=False)}" for sheet, frame in sheets.items())
+    if extension == 'pdf':
+        from pypdf import PdfReader
+        return name, '\n'.join(page.extract_text() or '' for page in PdfReader(io.BytesIO(content)).pages)
+    if extension == 'docx':
+        from docx import Document
+        return name, '\n'.join(paragraph.text for paragraph in Document(io.BytesIO(content)).paragraphs)
+    if extension in {'txt','md'}: return name, content.decode('utf-8', errors='replace')
+    raise ValueError('支持 PDF、Word、Excel、CSV、TXT 或 Markdown 文件。')
+
+@app.post('/api/knowledge-graph/ingest')
+def ingest_knowledge():
+    payload = request.form if request.form else (request.get_json(silent=True) or {})
+    mode = str(payload.get('mode') or 'text').strip()
+    try:
+        if mode == 'file':
+            file = request.files.get('file')
+            if not file: raise ValueError('请选择知识文件。')
+            title, content = knowledge_content_from_file(file)
+            source_type, source_ref = 'user_file', title
+        elif mode == 'url':
+            source_ref = str(payload.get('url') or '').strip()
+            parsed = urlparse(source_ref)
+            if parsed.scheme not in {'http','https'} or not parsed.netloc: raise ValueError('请输入有效的 HTTP 或 HTTPS URL。')
+            with urlopen(Request(source_ref, headers={'User-Agent':'CMMI-Knowledge-Graph/1.0'}), timeout=12) as response:
+                content = response.read(1_500_000).decode('utf-8', errors='replace')
+            title, source_type = str(payload.get('title') or parsed.netloc), 'user_url'
+        else:
+            content = str(payload.get('content') or '').strip()
+            if not content: raise ValueError('请输入需要沉淀的知识内容。')
+            title = str(payload.get('title') or '用户知识笔记').strip()
+            source_type = 'user_voice' if mode == 'voice' else 'user_text'
+            source_ref = 'browser_speech' if mode == 'voice' else 'manual_authoring'
+        document = make_document(source_type, title, content, {'category':'用户补充知识', 'mode':mode}, source_ref)
+        save_knowledge_documents([document])
+        return jsonify({'knowledge_id':document['knowledge_id'], 'message':'知识已向量化并加入图谱。'})
+    except ValueError as error:
+        return jsonify({'error':str(error)}), 400
+    except Exception as error:
+        app.logger.exception('knowledge ingest failed')
+        return jsonify({'error':f'知识导入失败：{str(error)[:160]}'}), 500
+
+@app.get('/cmmi-assessment')
+def cmmi_assessment():
+    return render_template('cmmi_assessment.html')
+
+@app.get('/api/cmmi/templates/<evidence_type>')
+def cmmi_evidence_template(evidence_type):
+    if evidence_type not in EVIDENCE_COLUMNS: return jsonify({'error':'未知证据类型。'}), 404
+    filename = f'cmmi_{evidence_type}_template.xlsx'
+    path = os.path.join(app.static_folder, 'cmmi_templates', filename)
+    if not os.path.exists(path): return jsonify({'error':'模板文件尚未生成。'}), 503
+    return send_file(path, as_attachment=True, download_name=filename,
+                     mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+@app.post('/api/cmmi/evidence/<evidence_type>')
+def upload_cmmi_evidence(evidence_type):
+    if evidence_type not in EVIDENCE_COLUMNS: return jsonify({'error':'未知证据类型。'}), 404
+    file = request.files.get('file')
+    if not file: return jsonify({'error':'请选择要上传的表格文件。'}), 400
+    try:
+        rows, filename, columns = evidence_rows_from_upload(evidence_type, file)
+        upload_id = persist_evidence(evidence_type, rows, filename, columns)
+        return jsonify({'upload_id':upload_id, 'evidence_type':evidence_type, 'filename':filename,
+                        'row_count':len(rows), 'message':f'已导入 {len(rows)} 条{ "沟通" if evidence_type == "communication" else "产出物" }证据。'})
+    except ValueError as error:
+        return jsonify({'error':str(error)}), 400
+    except Exception as error:
+        app.logger.exception('CMMI evidence upload failed')
+        return jsonify({'error':f'证据保存失败：{str(error)[:160]}'}), 500
+
+@app.get('/api/cmmi/evidence/summary')
+def cmmi_evidence_summary():
+    rows = query("""SELECT evidence_type, count(*) AS uploads, coalesce(sum(row_count),0) AS rows,
+                     max(uploaded_at) AS latest_upload
+                   FROM cmmi_evidence_uploads GROUP BY evidence_type ORDER BY evidence_type""")
+    return jsonify({'evidence':{row['evidence_type']:row for row in rows}})
+
+@app.get('/api/workforce')
+def workforce_data():
+    grain = request.args.get('grain', 'month')
+    grain = grain if grain in {'month', 'quarter'} else 'month'
+    period_expression = "date_trunc('quarter', effective_month)::date" if grain == 'quarter' else 'effective_month'
+    label_expression = "to_char(date_trunc('quarter', effective_month), 'YYYY') || '-Q' || extract(quarter FROM effective_month)" if grain == 'quarter' else "to_char(effective_month, 'YYYY-MM')"
+    periods = query(f"""SELECT DISTINCT {period_expression} AS period_start, {label_expression} AS period_label
+        FROM workforce_assignments ORDER BY period_start""")
+    period = request.args.get('period', periods[-1]['period_start'] if periods else '')
+    valid_periods = {row['period_start'] for row in periods}
+    period = period if period in valid_periods else (periods[-1]['period_start'] if periods else '')
+    if not period:
+        return jsonify({'error':'员工模拟数据尚未初始化。'}), 503
+    trend = query(f"""SELECT {period_expression} AS period_start, {label_expression} AS period_label,
+        count(DISTINCT employee_id) FILTER (WHERE employment_status='active') AS active_people,
+        count(DISTINCT employee_id) FILTER (WHERE change_type='hire') AS hires,
+        count(DISTINCT employee_id) FILTER (WHERE change_type='leave') AS leavers,
+        count(DISTINCT employee_id) FILTER (WHERE change_type='transfer_in') AS transfers
+      FROM workforce_assignments GROUP BY 1,2 ORDER BY 1""")
+    current = query(f"""WITH selected AS (
+        SELECT * FROM workforce_assignments WHERE {period_expression}={sql_lit(period)} AND employment_status='active'
+      ) SELECT count(DISTINCT selected.employee_id) AS active_people,
+        coalesce(sum(selected.fte),0) AS active_fte,
+        count(DISTINCT selected.employee_id) FILTER (WHERE selected.change_type='hire') AS hires,
+        count(DISTINCT selected.employee_id) FILTER (WHERE selected.change_type='transfer_in') AS transfers,
+        (SELECT count(*) FROM workforce_accounts account WHERE account.account_status='active' AND account.created_at <= ({sql_lit(period)}::date + interval '{'3 months' if grain == 'quarter' else '1 month'}')::date AND (account.deactivated_at IS NULL OR account.deactivated_at > {sql_lit(period)}::date)) AS active_accounts,
+        (SELECT count(*) FROM workforce_accounts WHERE account_status='pending_review') AS accounts_pending_review
+      FROM selected""")[0]
+    teams = query(f"""WITH selected AS (
+        SELECT * FROM workforce_assignments WHERE {period_expression}={sql_lit(period)} AND employment_status='active'
+      ), delivery_metrics AS (
+        SELECT dimension_value AS team,
+          coalesce(sum(metric_value) FILTER (WHERE metric_key='delivery_completed_count'),0) AS delivery_count,
+          coalesce(sum(metric_value) FILTER (WHERE metric_key='delivery_completed_story_points'),0) AS story_points,
+          coalesce(sum(metric_value) FILTER (WHERE metric_key='defect_completed_count'),0) AS defect_count
+        FROM metric_eav
+        WHERE time_grain={sql_lit(grain)} AND dimension_type='team' AND period_start={sql_lit(period)}
+        GROUP BY dimension_value
+      ) SELECT selected.delivery_team AS team, max(selected.project) AS project, count(DISTINCT selected.employee_id) AS people_count,
+        count(DISTINCT selected.employee_id)::numeric AS fte, count(DISTINCT selected.employee_id) FILTER (WHERE selected.change_type IN ('hire','transfer_in')) AS inflow,
+        count(DISTINCT account.account_id) FILTER (WHERE account.account_status='active') AS account_count,
+        coalesce(max(delivery_metrics.story_points),0) AS story_points,
+        round(100 * max(delivery_metrics.delivery_count) / nullif(max(delivery_metrics.story_points),0),2) AS throughput,
+        round(100 * max(delivery_metrics.defect_count) / nullif(max(delivery_metrics.story_points),0),2) AS defect_rate,
+        round(max(delivery_metrics.story_points) / nullif(count(DISTINCT selected.employee_id),0),2) AS story_points_per_person
+      FROM selected
+      LEFT JOIN workforce_accounts account ON account.employee_id=selected.employee_id
+      INNER JOIN delivery_metrics ON delivery_metrics.team=selected.delivery_team AND delivery_metrics.story_points > 0
+      GROUP BY selected.delivery_team ORDER BY people_count DESC, team""")
+    people = query(f"""WITH selected AS (
+        SELECT * FROM workforce_assignments WHERE {period_expression}={sql_lit(period)}
+      ) SELECT person.employee_id, person.display_name, person.role_name, selected.delivery_team, selected.project,
+        selected.employment_status, selected.change_type, count(account.account_id) FILTER (WHERE account.account_status='active') AS active_accounts,
+        count(account.account_id) FILTER (WHERE account.account_status='disabled') AS disabled_accounts
+      FROM selected JOIN workforce_people person ON person.employee_id=selected.employee_id
+      LEFT JOIN workforce_accounts account ON account.employee_id=person.employee_id
+      GROUP BY person.employee_id,person.display_name,person.role_name,selected.delivery_team,selected.project,selected.employment_status,selected.change_type
+      ORDER BY selected.employment_status, selected.delivery_team, person.employee_id LIMIT 120""")
+    return jsonify({'grain':grain, 'period':period, 'periods':periods, 'trend':trend, 'summary':current,
+                    'teams':teams, 'people':people,
+                    'data_notice':'模拟身份与账户基于账户治理字段结构生成；在岗团队、人员规模与异动由同周期实际完成故事点、吞吐量和缺陷率联合推演。'})
+
+
+@app.get('/api/workforce/template')
+def workforce_import_template():
+    path = os.path.join(app.static_folder, 'templates', 'workforce_import_template.xlsx')
+    if not os.path.exists(path): return jsonify({'error':'员工导入模板尚未生成。'}), 503
+    return send_file(path, as_attachment=True, download_name='员工与账户增量导入模板.xlsx',
+                     mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+
+@app.post('/api/workforce/import')
+def import_workforce():
+    file = request.files.get('file')
+    if not file: return jsonify({'error':'请选择 Excel 或 CSV 文件。'}), 400
+    try:
+        rows, filename = workforce_rows_from_upload(file)
+        result = persist_workforce_import(rows, filename)
+        result['message'] = f"已处理 {result['row_count']} 行：新增 {result['inserted_count']}，更新 {result['updated_count']}，无变化 {result['skipped_count']}。"
+        return jsonify(result)
+    except ValueError as error:
+        return jsonify({'error':str(error)}), 400
+    except Exception as error:
+        app.logger.exception('workforce import failed')
+        return jsonify({'error':f'人员与账户导入失败：{str(error)[:160]}'}), 500
+
+
+@app.get('/api/workforce/import-history')
+def workforce_import_history():
+    batches = query("""SELECT batch_id,source_filename,row_count,inserted_count,updated_count,skipped_count,source_kind,note,uploaded_at
+      FROM workforce_import_batches ORDER BY uploaded_at DESC LIMIT 24""")
+    logs = query("""SELECT log.batch_id,log.employee_id,log.entity_type,log.action_type,log.field_name,log.before_value,log.after_value,
+      log.effective_month,log.created_at,batch.source_filename,batch.source_kind
+      FROM workforce_update_logs log JOIN workforce_import_batches batch ON batch.batch_id=log.batch_id
+      ORDER BY log.created_at DESC,log.log_id DESC LIMIT 80""")
+    return jsonify({'batches':batches, 'logs':logs})
+
+@app.get('/api/knowledge-assets')
+def knowledge_asset_data():
+    summary = query("""SELECT count(*) AS asset_count,
+        round(avg(completeness_score),2) AS average_completeness_score,
+        round(avg(traceability_score),2) AS average_traceability_score,
+        count(*) FILTER (WHERE review_status IN ('已评审','通过','Approved','Done')) AS reviewed_count,
+        count(*) FILTER (WHERE source_date_known=false) AS current_baseline_count,
+        count(*) FILTER (WHERE upload_id='simulation_deliverable_timeline_2024_2026') AS simulated_timeline_count
+      FROM cmmi_deliverable_evidence""")[0]
+    assets = query("""SELECT artifact_name, artifact_type, project, owner_name, version, review_status, upload_id,
+        completeness_score, traceability_score, source_date_known, temporal_note, evidence_link
+      FROM cmmi_deliverable_evidence
+      ORDER BY source_date_known, completeness_score ASC NULLS LAST, artifact_name
+      LIMIT 80""")
+    by_type = query("""SELECT coalesce(nullif(artifact_type,''), '未分类') AS name, count(*) AS value
+      FROM cmmi_deliverable_evidence GROUP BY 1 ORDER BY value DESC, name LIMIT 12""")
+    by_project = query("""SELECT coalesce(nullif(project,''), '未归属项目集') AS name, count(*) AS value
+      FROM cmmi_deliverable_evidence GROUP BY 1 ORDER BY value DESC, name LIMIT 12""")
+    by_review = query("""SELECT coalesce(nullif(review_status,''), '未标记') AS name, count(*) AS value
+      FROM cmmi_deliverable_evidence GROUP BY 1 ORDER BY value DESC, name""")
+    cmmi_domains = query("""WITH source AS (
+        SELECT id, concat_ws(' ', artifact_type, artifact_name, project) AS source_text
+        FROM cmmi_deliverable_evidence
+      ), mapped AS (
+        SELECT source.id, domain.code, domain.name
+        FROM source CROSS JOIN LATERAL (VALUES
+          ('MPA', '过程资产管理', true),
+          ('GOV', '治理', source.source_text ~* '治理|规范|制度'),
+          ('PCM', '过程管理', source.source_text ~* '过程|PAD|流程'),
+          ('CAR', '因果分析与解决', source.source_text ~* 'CAR|复盘|根因|经验'),
+          ('TS', '技术解决方案', source.source_text ~* '架构|技术|设计|方案'),
+          ('RDM', '需求开发与管理', source.source_text ~* '需求|requirement'),
+          ('VV', '验证与确认', source.source_text ~* '测试|验证|确认'),
+          ('PQA', '过程与产品质量保证', source.source_text ~* '质量|评审|审核'),
+          ('MRO', '风险与机会管理', source.source_text ~* '风险|机会'),
+          ('PLAN', '策划', source.source_text ~* '计划|策划')
+        ) AS domain(code, name, matched) WHERE domain.matched
+      ) SELECT code, name, count(DISTINCT id) AS value
+      FROM mapped GROUP BY code, name ORDER BY value DESC, code""")
+    trend = query("""SELECT date_trunc('month', evidence_date)::date AS period_start,
+        to_char(evidence_date, 'YYYY-MM') AS period_label, count(*) AS added_count
+      FROM cmmi_deliverable_evidence WHERE source_date_known=true
+      GROUP BY 1,2 ORDER BY 1""")
+    return jsonify({'summary':summary, 'assets':assets,
+                    'distributions': {'type':by_type, 'project':by_project, 'review':by_review, 'cmmi_domain':cmmi_domains},
+                    'trend':trend,
+                    'trend_notice':'趋势包含明确标识的 2024-01 至 2026-04 模拟产出物时间序列；现有上传的无日期真实基线仍仅作为当前库存展示。',
+                    'cmmi_domain_notice':'过程域图为产出物证据标签映射，可用于识别证据覆盖与补证方向；不代表 CMMI 成熟度或能力评级。'})
+
+@app.get('/ai-admin')
+def ai_admin():
+    return render_template('ai_admin.html')
+
+@app.get('/api/admin/llm-usage')
+def admin_llm_usage():
+    summary=query("SELECT count(*) AS requests, coalesce(sum(total_tokens),0) AS tokens, coalesce(sum(latency_ms),0) AS latency_ms FROM llm_usage_logs WHERE created_at >= now()-interval '30 days'")[0]
+    models=query("SELECT model_provider,model_name,count(*) AS requests,sum(total_tokens) AS tokens,round(avg(latency_ms)) AS avg_latency_ms FROM llm_usage_logs GROUP BY 1,2 ORDER BY tokens DESC")
+    recent=query("SELECT feature_code,entry_point,model_provider,model_name,input_tokens,output_tokens,total_tokens,latency_ms,status,created_at FROM llm_usage_logs ORDER BY created_at DESC LIMIT 80")
+    return jsonify({'summary':summary,'models':models,'recent':recent})
+
+@app.get('/api/admin/agent-workflows')
+def admin_agent_workflows():
+    catalog=[{'id':'delivery_efficiency_insight','title':'交付效能智能解读','summary':'指标快照 -> 同期基准 -> 模型生成 -> 可验证建议','nodes':['指标快照','基准对比','模型生成','结果封装']}]
+    runs=query("SELECT run_id,workflow_id,entry_point,status,elapsed_ms,steps,context,created_at FROM agent_workflow_runs ORDER BY created_at DESC LIMIT 60")
+    return jsonify({'catalog':catalog,'runs':runs})
+
+@app.post('/api/admin/model-health')
+def admin_model_health():
+    health = model_health()
+    recent = query("SELECT status, latency_ms, created_at FROM llm_usage_logs WHERE model_provider = 'open_webui' ORDER BY created_at DESC LIMIT 1")
+    health['last_inference'] = recent[0] if recent else None
+    return jsonify(health)
+
+@app.route('/api/admin/model-config', methods=['GET', 'POST'])
+def admin_model_config():
+    if request.method == 'GET':
+        return jsonify(model_settings())
+    payload = request.get_json(silent=True) or {}
+    try:
+        return jsonify(update_model(str(payload.get('model', '')).strip()))
+    except ValueError as error:
+        return jsonify({'error': str(error)}), 400
+
+@app.route('/api/admin/cmmi-target', methods=['GET', 'POST'])
+def admin_cmmi_target():
+    if request.method == 'GET':
+        return jsonify({'target_level': cmmi_target_level(), 'available_levels': [3, 4, 5],
+                        'notice': '目标等级用于过程域改进差距映射，不构成 CMMI 认证、成熟度或能力评级。'})
+    payload = request.get_json(silent=True) or {}
+    try:
+        level = int(payload.get('target_level'))
+    except (TypeError, ValueError):
+        level = 0
+    if level not in {3, 4, 5}:
+        return jsonify({'error': 'CMMI 目标等级仅可设置为 3、4 或 5。'}), 400
+    query(f"""INSERT INTO metric_settings (setting_key, setting_value, updated_at)
+              VALUES ({sql_lit(CMMI_TARGET_SETTING)}, {sql_lit(json.dumps({'level': level}))}::jsonb, now())
+              ON CONFLICT (setting_key) DO UPDATE SET setting_value=EXCLUDED.setting_value, updated_at=now()""")
+    return jsonify({'target_level': level, 'notice': '目标已保存。后续 PA 差距评估将按此目标等级映射要求项。'})
 
 @app.get("/api/options")
 def options():
@@ -73,10 +670,79 @@ def metrics():
     totals["defects_per_100_points"] = round(100 * float(totals["completed_defects"]) / points, 2) if points else None
     return jsonify({"grain": grain, "dimension": dimension, "value": value, "periods": rows, "summary": totals})
 
+@app.get('/api/dashboard-delivery-mix')
+def dashboard_delivery_mix():
+    """Monthly completed delivery throughput split by story and technical request."""
+    _, dimension, value, _ = selection()
+    if not value:
+        return jsonify({'periods': [], 'notice': '当前筛选范围没有可用的交付维度。'})
+    dimension_filter = ''
+    if dimension == 'team':
+        dimension_filter = f"AND coalesce(nullif(delivery_team,''),'未分配交付团队')={sql_lit(value)}"
+    elif dimension == 'project':
+        dimension_filter = f"AND coalesce(nullif(project,''),'未分配项目集')={sql_lit(value)}"
+    rows = query(f"""
+        WITH completed_statuses AS (
+          SELECT jsonb_array_elements_text(setting_value) AS status
+          FROM metric_settings WHERE setting_key='completed_statuses'
+        ), completed AS (
+          SELECT source_type, resolved_at
+          FROM jira_issues
+          WHERE source_type IN ('story','technical_request') AND resolved_at IS NOT NULL
+            AND status IN (SELECT status FROM completed_statuses) {dimension_filter}
+        ) SELECT date_trunc('month', resolved_at)::date AS period_start, to_char(resolved_at, 'YYYY-MM') AS period_label,
+          count(*) FILTER (WHERE source_type='story') AS story_completed,
+          count(*) FILTER (WHERE source_type='technical_request') AS technical_completed,
+          count(*) AS completed_total,
+          round(100 * count(*) FILTER (WHERE source_type='story')::numeric / nullif(count(*), 0), 2) AS story_share_percent,
+          round(100 * count(*) FILTER (WHERE source_type='technical_request')::numeric / nullif(count(*), 0), 2) AS technical_share_percent
+        FROM completed GROUP BY 1,2 ORDER BY period_start
+    """)
+    return jsonify({'periods': rows,
+                    'notice': '按 Resolved 月份与当前完成状态配置统计。每根柱由已完成的故事和技术需求构成，表示月度完成吞吐量及其工作项结构。'})
+
+@app.get('/api/dashboard-governance')
+def dashboard_governance():
+    """Aggregate monthly governance facts into the dashboard's selected time grain."""
+    grain, dimension, value, _ = selection()
+    if not value:
+        return jsonify({'periods': [], 'asset_current_baseline_count': 0, 'asset_note': '当前筛选范围没有交付效能数据。'})
+    metric_where = f"time_grain={sql_lit(grain)} AND dimension_type={sql_lit(dimension)} AND dimension_value={sql_lit(value)}"
+    delivery_rows = query(f"""SELECT period_start, period_label,
+      max(metric_value) FILTER (WHERE metric_key='throughput_per_100_story_points') AS throughput,
+      max(metric_value) FILTER (WHERE metric_key='defect_rate_per_100_story_points') AS defects
+      FROM metric_eav WHERE {metric_where} GROUP BY 1,2 ORDER BY period_start""")
+    meeting_dimension = 'all' if dimension == 'all' else dimension
+    meeting_value_filter = "AND dimension_value='全部'" if dimension == 'all' else f"AND dimension_value={sql_lit(value)}"
+    meeting_rows = query(f"""SELECT period_start,
+      max(metric_value) FILTER (WHERE metric_key='meeting_count') AS meeting_count
+      FROM meeting_metric_eav WHERE time_grain={sql_lit(grain)} AND dimension_type={sql_lit(meeting_dimension)} {meeting_value_filter}
+      GROUP BY period_start""")
+    asset_grain = {'month': 'month', 'quarter': 'quarter', 'year': 'year'}.get(grain)
+    dated_assets = query(f"""SELECT date_trunc('{asset_grain}', evidence_date)::date AS period_start, count(*) AS asset_count
+      FROM cmmi_deliverable_evidence WHERE source_date_known=true GROUP BY 1 ORDER BY 1""") if asset_grain else []
+    baseline = query("SELECT count(*) AS asset_count FROM cmmi_deliverable_evidence WHERE source_date_known=false")[0]
+    meetings = {row['period_start']: row.get('meeting_count') for row in meeting_rows}
+    assets = {row['period_start']: int(row.get('asset_count') or 0) for row in dated_assets}
+    cumulative_assets = 0
+    periods = []
+    for index, row in enumerate(delivery_rows):
+        period = row['period_start']
+        cumulative_assets += assets.get(period, 0)
+        periods.append({**row, 'meeting_count': meetings.get(period), 'dated_asset_cumulative': cumulative_assets,
+                        'current_asset_baseline': int(baseline.get('asset_count') or 0) if index == len(delivery_rows) - 1 else None})
+    baseline_count = int(baseline.get('asset_count') or 0)
+    grain_note = {'month': '月度原子数据', 'quarter': '月度数据按季度聚合', 'year': '月度数据按年度聚合'}.get(grain, '产出物暂不按 Sprint 归属')
+    note = (f'当前真实产出物基线无历史日期，仅在最新{GRAINS[grain]}标记；趋势包含明确标识的模拟产出物，后续上传的带日期产出物也会按月份累计。{grain_note}。'
+            if baseline_count else '当前没有无日期产出物基线；带日期的产出物会按月份累计。')
+    return jsonify({'grain': grain, 'periods': periods, 'asset_current_baseline_count': baseline_count, 'asset_note': note,
+                    'scope_label': '组织级产出物基线（不参与团队成熟度评分）'})
+
 @app.get("/api/comparison")
 def comparison_data():
     grain = request.args.get("grain", "month")
     grain = grain if grain in {"year", "quarter", "month", "week"} else "month"
+    date_part = {"year": "year", "quarter": "quarter", "month": "month", "week": "week"}[grain]
     records = query(f"""
         WITH team_metrics AS (
           SELECT period_start, period_label, dimension_value AS team,
@@ -85,6 +751,32 @@ def comparison_data():
           FROM metric_eav
           WHERE time_grain = {sql_lit(grain)} AND dimension_type = 'team'
           GROUP BY period_start, period_label, dimension_value
+        ), meeting_metrics AS (
+          SELECT date_trunc({sql_lit(date_part)}, occurred_at)::date AS period_start,
+            delivery_team AS team,
+            count(*)::numeric AS meeting_count,
+            round(sum(duration_minutes)::numeric / 60, 2) AS meeting_hours,
+            round(avg(cmmi_score), 2) AS cmmi_quantitative_score,
+            sum(action_item_count)::numeric AS action_item_count
+          FROM meeting_records
+          GROUP BY 1, 2
+        ), communication_evidence AS (
+          SELECT date_trunc({sql_lit(date_part)}, evidence_date)::date AS period_start,
+            delivery_team AS team,
+            count(*)::numeric AS communication_evidence_count
+          FROM cmmi_communication_evidence
+          WHERE coalesce(delivery_team, '') <> ''
+          GROUP BY 1, 2
+        ), unified AS (
+          SELECT delivery.period_start, delivery.period_label, delivery.team, delivery.throughput, delivery.defects,
+            coalesce(meeting.meeting_count, 0) AS meeting_count,
+            coalesce(meeting.meeting_hours, 0) AS meeting_hours,
+            meeting.cmmi_quantitative_score,
+            coalesce(meeting.action_item_count, 0) AS action_item_count,
+            coalesce(evidence.communication_evidence_count, 0) AS communication_evidence_count
+          FROM team_metrics delivery
+          LEFT JOIN meeting_metrics meeting ON meeting.period_start = delivery.period_start AND meeting.team = delivery.team
+          LEFT JOIN communication_evidence evidence ON evidence.period_start = delivery.period_start AND evidence.team = delivery.team
         ), annotated AS (
           SELECT *,
             round(avg(throughput) OVER (PARTITION BY period_start), 2) AS throughput_avg,
@@ -92,13 +784,46 @@ def comparison_data():
             round(max(throughput) OVER (PARTITION BY period_start), 2) AS throughput_max,
             round(avg(defects) OVER (PARTITION BY period_start), 2) AS defects_avg,
             round(min(defects) OVER (PARTITION BY period_start), 2) AS defects_min,
-            round(max(defects) OVER (PARTITION BY period_start), 2) AS defects_max
-          FROM team_metrics
+            round(max(defects) OVER (PARTITION BY period_start), 2) AS defects_max,
+            round(avg(meeting_count) OVER (PARTITION BY period_start), 2) AS communication_avg,
+            round(min(meeting_count) OVER (PARTITION BY period_start), 2) AS communication_min,
+            round(max(meeting_count) OVER (PARTITION BY period_start), 2) AS communication_max,
+            round(avg(cmmi_quantitative_score) OVER (PARTITION BY period_start), 2) AS cmmi_quantitative_avg,
+            round(min(cmmi_quantitative_score) OVER (PARTITION BY period_start), 2) AS cmmi_quantitative_min,
+            round(max(cmmi_quantitative_score) OVER (PARTITION BY period_start), 2) AS cmmi_quantitative_max
+          FROM unified
           WHERE throughput IS NOT NULL AND defects IS NOT NULL
         )
         SELECT * FROM annotated ORDER BY period_start, team
     """)
-    return jsonify({"grain": grain, "grain_label": GRAINS[grain], "records": records})
+    return jsonify({"grain": grain, "grain_label": GRAINS[grain], "records": records,
+                    "cmmi_notice": "CMMI 量化观察分来自会议量化台账，仅用于过程数据横向观察；不代表 CMMI 成熟度或能力评级。"})
+
+def ai_analyze_payload(payload):
+    context = payload.get("context") if isinstance(payload.get("context"), dict) else {}
+    subject = str(context.get("subject") or "当前图表").strip()
+    model_result = analyze({"title": subject, "entity_name": subject, **context})
+    if model_result.get("mode") == "llm":
+        return jsonify({"status":"completed", "analysis": model_result["text"], "provider": "open_webui", "request_id": model_result.get("request_id")})
+    throughput = context.get("throughput", "--")
+    defects = context.get("defects", "--")
+    return jsonify({"status":"fallback", "provider":"rule_based_fallback", "request_id": model_result.get("request_id"), "warning":model_result.get("warning"), "analysis": f"{subject} 在 {context.get('period','当前范围')} 的百人天吞吐量为 {throughput}，百人天缺陷率为 {defects}。请将吞吐量与同周期均值、缺陷率与团队历史趋势一起判断：吞吐量提升且缺陷率下降通常表示交付效率改善；任何偏离都应结合故事点估算、缺陷分级、发布节奏与团队变更进一步验证。建议先核查故事点完整性、故障完成状态和近期版本发布记录。"})
+
+@app.post("/api/ai/analyze")
+def ai_analyze():
+    return ai_analyze_payload(request.get_json(silent=True) or {})
+
+@app.post("/api/ai/analyze/stream")
+def ai_analyze_stream():
+    payload = request.get_json(silent=True) or {}
+    context = payload.get("context") if isinstance(payload.get("context"), dict) else {}
+    subject = str(context.get("subject") or "当前图表").strip()
+
+    def event_stream():
+        for item in analyze_stream({"title": subject, "entity_name": subject, **context}):
+            yield f"event: {item['event']}\ndata: {json.dumps(item['data'], ensure_ascii=False)}\n\n"
+
+    return Response(stream_with_context(event_stream()), mimetype="text/event-stream", headers={"Cache-Control":"no-cache", "X-Accel-Buffering":"no"})
 
 @app.get("/api/sa-rankings")
 def sa_ranking_data():
@@ -114,7 +839,417 @@ def sa_ranking_data():
       max(metric_value) FILTER (WHERE metric_key='defect_rate_per_100_story_points') AS defects
       FROM sa_metric_eav WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)}
       GROUP BY entity_type,entity_name ORDER BY entity_type, rank, entity_name""") if period else []
-    return jsonify({"grain":grain,"period":period,"periods":periods,"rows":rows})
+    interval = {'week': "1 week", 'month': "1 month", 'quarter': "3 months", 'year': "1 year"}[grain]
+    observations = query(f"""WITH ranked_teams AS (
+        SELECT entity_name AS delivery_team FROM sa_metric_eav
+        WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)} AND entity_type='team'
+      ), team_observations AS (
+        SELECT ranked_teams.delivery_team,
+          max(metric_value) FILTER (WHERE metric_key='meeting_count') AS meeting_count,
+          max(metric_value) FILTER (WHERE metric_key='avg_cmmi_score') AS cmmi_observation
+        FROM ranked_teams LEFT JOIN meeting_metric_eav meeting
+          ON meeting.time_grain={sql_lit(grain)} AND meeting.period_start={sql_lit(period)}
+          AND meeting.dimension_type='team' AND meeting.dimension_value=ranked_teams.delivery_team
+        GROUP BY 1
+      ), assignments AS (
+        SELECT DISTINCT assignment.sa_name, assignment.delivery_team
+        FROM sa_team_assignments assignment JOIN ranked_teams ON ranked_teams.delivery_team=assignment.delivery_team
+        WHERE assignment.quarter_start < ({sql_lit(period)}::date + interval '{interval}')::date
+          AND assignment.quarter_end >= {sql_lit(period)}::date
+      ) SELECT assignments.sa_name AS architect, assignments.delivery_team,
+          count(*) OVER (PARTITION BY assignments.sa_name) AS team_count,
+          coalesce(team_observations.meeting_count, 0) AS meeting_count,
+          team_observations.cmmi_observation
+        FROM assignments LEFT JOIN team_observations ON team_observations.delivery_team=assignments.delivery_team""") if period else []
+    by_architect = {}
+    by_team = {}
+    portfolio_teams = {}
+    seen_assignments = set()
+    team_metrics = {row['entity_name']: row for row in rows if row['entity_type'] == 'team'}
+    for item in observations:
+        architect = item.get('architect')
+        team = item.get('delivery_team')
+        assignment_key = (architect, team)
+        if architect and team and assignment_key in seen_assignments:
+            continue
+        if architect and team:
+            seen_assignments.add(assignment_key)
+        if architect:
+            summary = by_architect.setdefault(architect, {'team_count': 0, 'meeting_count': 0, 'cmmi_values': []})
+            summary['team_count'] = max(summary['team_count'], int(item.get('team_count') or 0))
+            summary['meeting_count'] += float(item.get('meeting_count') or 0)
+            if item.get('cmmi_observation') is not None: summary['cmmi_values'].append(float(item['cmmi_observation']))
+        if team and architect and team not in by_team: by_team[team] = architect
+        if team and architect:
+            metrics = team_metrics.get(team, {})
+            portfolio_teams.setdefault(architect, []).append({
+                'entity_name': team, 'rank': metrics.get('rank'), 'score': metrics.get('score'),
+                'throughput': metrics.get('throughput'), 'defects': metrics.get('defects'),
+                'meeting_count': item.get('meeting_count'), 'cmmi_quantitative_score': item.get('cmmi_observation'),
+            })
+    for row in rows:
+        if row['entity_type'] == 'architect':
+            summary = by_architect.get(row['entity_name'], {})
+            row['team_count'] = summary.get('team_count', 0)
+            row['meeting_count'] = round(summary.get('meeting_count', 0), 2)
+            values = summary.get('cmmi_values', [])
+            row['cmmi_quantitative_score'] = round(sum(values) / len(values), 2) if values else None
+        else:
+            row['architect'] = by_team.get(row['entity_name'], '未映射 SA')
+            row['meeting_count'] = next((item.get('meeting_count') for item in observations if item.get('delivery_team') == row['entity_name']), None)
+            row['cmmi_quantitative_score'] = next((item.get('cmmi_observation') for item in observations if item.get('delivery_team') == row['entity_name']), None)
+    response = jsonify({"grain":grain,"period":period,"periods":periods,"rows":rows,"portfolios":portfolio_teams})
+    response.headers['Cache-Control'] = 'no-store, max-age=0'
+    return response
+
+@app.get('/api/meetings')
+def meeting_data():
+    grain = request.args.get('grain', 'month')
+    grain = grain if grain in {'year', 'quarter', 'month'} else 'month'
+    dimension = request.args.get('dimension', 'team')
+    dimension = dimension if dimension in {'team', 'project', 'organization'} else 'team'
+    entity_dimension = 'team' if dimension == 'organization' else dimension
+    periods = query(f"SELECT DISTINCT period_start, period_label FROM meeting_metric_eav WHERE time_grain={sql_lit(grain)} AND dimension_type='all' ORDER BY period_start")
+    period = request.args.get('period', periods[-1]['period_start'] if periods else '')
+    valid_periods = {row['period_start'] for row in periods}
+    period = period if period in valid_periods else (periods[-1]['period_start'] if periods else '')
+    trend = query(f"""SELECT period_start, period_label,
+      max(metric_value) FILTER (WHERE metric_key='meeting_count') AS meeting_count,
+      max(metric_value) FILTER (WHERE metric_key='meeting_hours') AS meeting_hours,
+      max(metric_value) FILTER (WHERE metric_key='avg_quality_score') AS quality,
+      max(metric_value) FILTER (WHERE metric_key='avg_cmmi_score') AS cmmi
+      FROM meeting_metric_eav WHERE time_grain={sql_lit(grain)} AND dimension_type='all'
+      GROUP BY 1,2 ORDER BY period_start""")
+    if not period:
+        return jsonify({'grain':grain,'dimension':dimension,'period':'','periods':[],'trend':[],'summary':{},'entities':[],'types':[]})
+    summary = query(f"""SELECT
+      max(metric_value) FILTER (WHERE metric_key='meeting_count') AS meeting_count,
+      max(metric_value) FILTER (WHERE metric_key='meeting_hours') AS meeting_hours,
+      max(metric_value) FILTER (WHERE metric_key='avg_quality_score') AS quality,
+      max(metric_value) FILTER (WHERE metric_key='avg_cmmi_score') AS cmmi,
+      max(metric_value) FILTER (WHERE metric_key='compliance_rate') AS compliance_rate
+      FROM meeting_metric_eav WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)} AND dimension_type='all'""")[0]
+    entities = query(f"""SELECT dimension_value AS name,
+      max(metric_value) FILTER (WHERE metric_key='meeting_count') AS meeting_count,
+      max(metric_value) FILTER (WHERE metric_key='meeting_hours') AS meeting_hours,
+      max(metric_value) FILTER (WHERE metric_key='avg_quality_score') AS quality,
+      max(metric_value) FILTER (WHERE metric_key='avg_cmmi_score') AS cmmi,
+      max(metric_value) FILTER (WHERE metric_key='compliance_rate') AS compliance_rate
+      FROM meeting_metric_eav WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)} AND dimension_type={sql_lit(entity_dimension)}
+      GROUP BY dimension_value ORDER BY quality DESC, meeting_count DESC, dimension_value""")
+    date_trunc = {'month':'month','quarter':'quarter','year':'year'}[grain]
+    types = query(f"""SELECT meeting_type, count(*) AS meeting_count, round(sum(duration_minutes)::numeric/60,2) AS meeting_hours
+      FROM meeting_records WHERE date_trunc({sql_lit(date_trunc)}, occurred_at)::date={sql_lit(period)}
+      GROUP BY meeting_type ORDER BY meeting_count DESC, meeting_type""")
+    return jsonify({'grain':grain,'dimension':dimension,'period':period,'periods':periods,'trend':trend,'summary':summary,'entities':entities,'types':types,'simulation':True})
+
+def cmmi_target_gap_map(process_domains, target_level, summary, evidence, efficiency, meeting_types):
+    """Map available, auditable evidence to the organization-selected target requirements.
+
+    This is deliberately a gap map rather than an inferred appraisal result: a missing
+    record stays missing even when proxy operational metrics look favorable.
+    """
+    meeting_count = int(summary.get('meeting_count') or 0)
+    action_count = int(summary.get('action_item_count') or 0)
+    has_communication = bool(evidence.get('communication_evidence_available')) or meeting_count > 0
+    has_deliverables = bool(evidence.get('deliverable_evidence_available'))
+    reviewed = int((evidence.get('deliverables') or {}).get('reviewed_artifacts') or 0) > 0
+    has_efficiency = bool(efficiency)
+    has_quality = summary.get('average_quality_score') is not None
+    has_risk = summary.get('average_risk_score') is not None
+    closed_actions = int((evidence.get('communication') or {}).get('closed_actions') or 0) > 0
+    technical = any(item.get('meeting_type') == '技术架构会议' and int(item.get('meeting_count') or 0) > 0 for item in meeting_types)
+    specific = {
+        'GOV': ('治理决策与责任记录', action_count > 0), 'MPA': ('版本、评审与可追溯性产出物', has_deliverables and reviewed),
+        'PCM': ('过程改进或部署行动记录', action_count > 0), 'MPM': ('效能度量与趋势基线', has_efficiency),
+        'PQA': ('质量评价或合规检查记录', has_quality), 'MRO': ('风险识别与处置记录', has_risk and action_count > 0),
+        'TS': ('技术方案或架构评审记录', technical), 'VV': ('验证结果或闭环记录', closed_actions),
+        'PLAN': ('计划、承诺或跟踪行动记录', action_count > 0), 'RDM': ('需求沟通、变更或追溯记录', has_communication),
+    }
+    results = []
+    for domain in process_domains:
+        label, specific_met = specific.get(domain['code'], ('该过程域的实施证据', False))
+        requirements = [
+            {'tier': 3, 'label': '已定义并执行的过程活动记录', 'met': meeting_count > 0},
+            {'tier': 3, 'label': label, 'met': specific_met},
+            {'tier': 3, 'label': '责任、沟通或评审证据链', 'met': has_communication or (domain['code'] == 'MPA' and has_deliverables)},
+        ]
+        if target_level >= 4:
+            requirements += [
+                {'tier': 4, 'label': '量化度量基线或目标记录', 'met': has_efficiency},
+                {'tier': 4, 'label': '定量偏差分析与管理行动', 'met': has_efficiency and action_count > 0},
+            ]
+        if target_level >= 5:
+            requirements += [
+                {'tier': 5, 'label': '根因分析与预防措施记录', 'met': False},
+                {'tier': 5, 'label': '改进部署效果或验证证据', 'met': closed_actions},
+            ]
+        covered = sum(1 for requirement in requirements if requirement['met'])
+        results.append({**domain, 'target_level': target_level, 'requirements': requirements,
+                        'required_count': len(requirements), 'covered_count': covered,
+                        'coverage_percent': round(100 * covered / len(requirements)) if requirements else 0,
+                        'gaps': [requirement['label'] for requirement in requirements if not requirement['met']]})
+    return results
+
+def meeting_cmmi_context(grain, dimension, period):
+    grain = grain if grain in {'year', 'quarter', 'month'} else 'month'
+    dimension = dimension if dimension in {'team', 'project', 'organization'} else 'team'
+    entity_dimension = 'team' if dimension == 'organization' else dimension
+    summary_rows = query(f"""SELECT
+      max(metric_value) FILTER (WHERE metric_key='meeting_count') AS meeting_count,
+      max(metric_value) FILTER (WHERE metric_key='meeting_hours') AS meeting_hours,
+      max(metric_value) FILTER (WHERE metric_key='avg_quality_score') AS average_quality_score,
+      max(metric_value) FILTER (WHERE metric_key='avg_cmmi_score') AS average_cmmi_score,
+      max(metric_value) FILTER (WHERE metric_key='avg_risk_score') AS average_risk_score,
+      max(metric_value) FILTER (WHERE metric_key='action_item_count') AS action_item_count,
+      max(metric_value) FILTER (WHERE metric_key='compliance_rate') AS compliance_rate
+      FROM meeting_metric_eav WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)} AND dimension_type='all'""")
+    summary = summary_rows[0] if summary_rows else {}
+    entities = query(f"""SELECT dimension_value AS name,
+      max(metric_value) FILTER (WHERE metric_key='meeting_count') AS meeting_count,
+      max(metric_value) FILTER (WHERE metric_key='avg_quality_score') AS quality,
+      max(metric_value) FILTER (WHERE metric_key='avg_cmmi_score') AS cmmi,
+      max(metric_value) FILTER (WHERE metric_key='compliance_rate') AS compliance_rate
+      FROM meeting_metric_eav WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)} AND dimension_type={sql_lit(entity_dimension)}
+      GROUP BY dimension_value ORDER BY quality DESC, dimension_value LIMIT 12""")
+    types = query(f"""SELECT meeting_type, count(*) AS meeting_count, round(sum(duration_minutes)::numeric/60,2) AS meeting_hours
+      FROM meeting_records WHERE date_trunc({sql_lit({'month':'month','quarter':'quarter','year':'year'}[grain])}, occurred_at)::date={sql_lit(period)}
+      GROUP BY meeting_type ORDER BY meeting_count DESC, meeting_type""")
+    date_part = {'month':'month','quarter':'quarter','year':'year'}[grain]
+    scope = f"date_trunc({sql_lit(date_part)}, evidence_date)::date={sql_lit(period)}"
+    communication_summary = query(f"""SELECT count(*) AS evidence_count,
+        count(DISTINCT nullif(delivery_team,'')) AS team_coverage,
+        count(DISTINCT nullif(project,'')) AS project_coverage,
+        count(DISTINCT nullif(architect,'')) AS architect_coverage,
+        count(*) FILTER (WHERE action_status IN ('已完成','完成','Closed','Done')) AS closed_actions
+      FROM cmmi_communication_evidence WHERE {scope}""")[0]
+    deliverable_summary = query(f"""SELECT count(*) AS evidence_count,
+        count(*) FILTER (WHERE source_date_known=false) AS current_real_baseline_count,
+        count(*) FILTER (WHERE source_date_known=true) AS dated_evidence_count,
+        count(DISTINCT nullif(delivery_team,'')) AS team_coverage,
+        count(DISTINCT nullif(project,'')) AS project_coverage,
+        count(DISTINCT nullif(architect,'')) AS architect_coverage,
+        round(avg(completeness_score),2) AS average_completeness_score,
+        round(avg(traceability_score),2) AS average_traceability_score,
+        count(*) FILTER (WHERE review_status IN ('已评审','通过','Approved','Done')) AS reviewed_artifacts
+      FROM cmmi_deliverable_evidence WHERE source_date_known=false OR {scope}""")[0]
+    team_evidence = query(f"""WITH evidence AS (
+        SELECT delivery_team AS entity_name, 'communication' AS source FROM cmmi_communication_evidence WHERE {scope}
+        UNION ALL SELECT delivery_team, 'deliverable' FROM cmmi_deliverable_evidence WHERE source_date_known=true AND {scope}
+      ) SELECT entity_name, count(*) AS evidence_count,
+        count(*) FILTER (WHERE source='communication') AS communication_count,
+        count(*) FILTER (WHERE source='deliverable') AS deliverable_count
+      FROM evidence WHERE coalesce(entity_name,'')<>'' GROUP BY entity_name ORDER BY evidence_count DESC, entity_name LIMIT 12""")
+    architect_evidence = query(f"""WITH evidence AS (
+        SELECT architect AS entity_name, 'communication' AS source FROM cmmi_communication_evidence WHERE {scope}
+        UNION ALL SELECT architect, 'deliverable' FROM cmmi_deliverable_evidence WHERE source_date_known=true AND {scope}
+      ) SELECT entity_name, count(*) AS evidence_count,
+        count(*) FILTER (WHERE source='communication') AS communication_count,
+        count(*) FILTER (WHERE source='deliverable') AS deliverable_count
+      FROM evidence WHERE coalesce(entity_name,'')<>'' GROUP BY entity_name ORDER BY evidence_count DESC, entity_name LIMIT 12""")
+    efficiency = query(f"""SELECT dimension_type, dimension_value AS entity_name,
+        max(metric_value) FILTER (WHERE metric_key='throughput_per_100_story_points') AS throughput,
+        max(metric_value) FILTER (WHERE metric_key='defect_rate_per_100_story_points') AS defect_rate
+      FROM metric_eav WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)}
+        AND dimension_type IN ('all','team','project')
+      GROUP BY dimension_type, dimension_value ORDER BY dimension_type, entity_name LIMIT 80""")
+    architect_efficiency = query(f"""SELECT entity_name,
+        max(metric_value) FILTER (WHERE metric_key='throughput_per_100_story_points') AS throughput,
+        max(metric_value) FILTER (WHERE metric_key='defect_rate_per_100_story_points') AS defect_rate,
+        max(metric_value) FILTER (WHERE metric_key='efficiency_rank') AS efficiency_rank
+      FROM sa_metric_eav WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)} AND entity_type='architect'
+      GROUP BY entity_name ORDER BY efficiency_rank NULLS LAST, entity_name LIMIT 30""")
+    is_organization = dimension == 'organization'
+    evidence = {
+        'communication_evidence_available': int(communication_summary.get('evidence_count') or 0) > 0,
+        'deliverable_evidence_available': int(deliverable_summary.get('evidence_count') or 0) > 0,
+        'communication': communication_summary,
+        'deliverables': deliverable_summary,
+        'team_coverage': team_evidence,
+        'architect_coverage': architect_evidence,
+    }
+    communication_management_available = int(summary.get('meeting_count') or 0) > 0 or evidence['communication_evidence_available']
+    process_domains = ([
+        {'code':'GOV', 'name':'治理', 'scope':'组织治理决策、责任与监督'},
+        {'code':'MPA', 'name':'过程资产管理', 'scope':'组织级产出物、版本、评审与可追溯性'},
+        {'code':'PCM', 'name':'过程管理', 'scope':'过程定义、部署与持续改进'},
+        {'code':'MPM', 'name':'绩效与度量管理', 'scope':'效能度量、趋势和管理决策'},
+        {'code':'PQA', 'name':'过程与产品质量保证', 'scope':'客观评价、合规和问题闭环'},
+        {'code':'MRO', 'name':'风险与机会管理', 'scope':'风险识别、升级和行动项验证'},
+        {'code':'TS', 'name':'技术解决方案', 'scope':'架构决策、技术评审和方案证据'},
+        {'code':'VV', 'name':'验证与确认', 'scope':'评审、验证记录和反馈闭环'}
+    ] if is_organization else [
+        {'code':'PLAN', 'name':'策划', 'scope':'工作策划、承诺和跟踪'},
+        {'code':'RDM', 'name':'需求开发与管理', 'scope':'需求沟通、变更与追溯'},
+        {'code':'MRO', 'name':'风险与机会管理', 'scope':'风险识别、行动项和升级'},
+        {'code':'MPM', 'name':'绩效与度量管理', 'scope':'效能指标、趋势和偏差'},
+        {'code':'PQA', 'name':'过程与产品质量保证', 'scope':'会议过程质量与合规证据'},
+        {'code':'TS', 'name':'技术解决方案', 'scope':'技术评审和架构决策'},
+        {'code':'VV', 'name':'验证与确认', 'scope':'行动项关闭与结果验证'}
+    ])
+    if not is_organization:
+        evidence['deliverables'] = {'included': False, 'reason': '产出物属于组织级证据，不进入团队级评分。'}
+        evidence['team_coverage'] = [row for row in team_evidence if int(row.get('communication_count') or 0) > 0]
+    target_level = cmmi_target_level()
+    process_domains = cmmi_target_gap_map(process_domains, target_level, summary, evidence, efficiency, types)
+    knowledge_context = retrieve_knowledge('CMMI 过程治理 沟通 协同 项目管理 风险 架构 质量 产出物 效能', limit=6)
+    return {'assessment_kind':'meeting_cmmi','subject':'组织级 CMMI 治理初筛' if is_organization else '团队级会议治理 CMMI 初筛','period':period,'time_grain':grain,
+            'evaluation_level':'organization' if is_organization else 'team',
+            'process_domains':process_domains,
+            'target_maturity_level':target_level,
+            'target_assessment_notice':'组织设定的目标等级用于过程域要求差距评估，不等同于 CMMI 认证、成熟度或能力评级。',
+            'comparison_dimension':'组织级（团队会议汇总）' if is_organization else ('交付团队' if dimension == 'team' else '项目集'),'summary':summary,
+            'entities':entities,'meeting_types':types,'efficiency_data':efficiency,'architect_efficiency':architect_efficiency,
+            'evidence':evidence,
+            'communication_evidence_available':evidence['communication_evidence_available'],
+            'communication_management_available':communication_management_available,
+            'deliverable_evidence_available':evidence['deliverable_evidence_available'] if is_organization else False,
+            'deliverable_temporal_notice':('产出物台账未提供日期，当前真实产出物基线仅反映现状，不用于证明历史月份的产出物状态。'
+                                          if int(deliverable_summary.get('current_real_baseline_count') or 0) > 0 else ''),
+            'knowledge_context':knowledge_context,
+            'data_notice':('组织级评估将会议综合态势与组织级产出物证据并列纳入初筛。' if is_organization else
+                           '团队级评估仅基于会议治理过程数据；产出物证据不用于团队成熟度评分。') + ' 会议数据为模拟评审台账数据，仅用于流程治理假设评估。'}
+
+def update_cmmi_job(job_id, status, phase, message, **fields):
+    additions = [f"status={sql_lit(status)}", f"phase={sql_lit(phase)}", f"message={sql_lit(message)}"]
+    additions.extend(f"{key}=now()" if value == 'now()' else f"{key}={sql_lit(value)}" for key, value in fields.items())
+    query(f"UPDATE meeting_cmmi_assessment_jobs SET {', '.join(additions)} WHERE job_id={sql_lit(job_id)}")
+
+def run_cmmi_job(job_id):
+    rows = query(f"SELECT time_grain, period_start, dimension_type FROM meeting_cmmi_assessment_jobs WHERE job_id={sql_lit(job_id)}")
+    if not rows: return
+    job = rows[0]
+    try:
+        update_cmmi_job(job_id, 'running', 'collecting_metrics', '正在收集会议治理指标与比较范围。', started_at='now()')
+        context = meeting_cmmi_context(job['time_grain'], job['dimension_type'], job['period_start'])
+        scope_label = '组织级会议综合与产出物治理' if context.get('evaluation_level') == 'organization' else '团队级会议治理过程域'
+        update_cmmi_job(job_id, 'running', 'model_reasoning', f'默认模型正在进行{scope_label}评估。')
+        result = analyze(context)
+        result_status = 'completed' if result.get('mode') == 'llm' else 'fallback'
+        model = model_settings()['model'] if result_status == 'completed' else 'rule_based_fallback'
+        update_cmmi_job(job_id, 'running', 'saving_snapshot', '正在保存评估快照与审计记录。', request_id=result.get('request_id') or '')
+        query(f"""INSERT INTO meeting_cmmi_assessment_snapshots
+          (time_grain, period_start, dimension_type, model_name, assessment, status, request_id, source_metrics)
+          VALUES ({sql_lit(job['time_grain'])}, {sql_lit(job['period_start'])}, {sql_lit(job['dimension_type'])}, {sql_lit(model)}, {sql_lit(result['text'])},
+                  {sql_lit(result_status)}, {sql_lit(result.get('request_id') or '')}, {sql_lit(json.dumps(context, ensure_ascii=False))}::jsonb)""")
+        update_cmmi_job(job_id, 'completed', 'completed', '评估已完成，新的 CMMI 快照已保存。', request_id=result.get('request_id') or '', completed_at='now()')
+    except Exception as error:
+        update_cmmi_job(job_id, 'failed', 'failed', '评估任务未完成。', error_message=str(error)[:500], completed_at='now()')
+
+def cmmi_worker():
+    while True:
+        run_cmmi_job(CMMI_JOB_QUEUE.get())
+        CMMI_JOB_QUEUE.task_done()
+
+def ensure_cmmi_worker():
+    global CMMI_WORKER_STARTED
+    with CMMI_QUEUE_LOCK:
+        if not CMMI_WORKER_STARTED:
+            threading.Thread(target=cmmi_worker, name='cmmi-assessment-worker', daemon=True).start()
+            CMMI_WORKER_STARTED = True
+
+def enqueue_cmmi_job(grain, dimension, period, batch_id=None):
+    job_id = 'cmmi_' + uuid.uuid4().hex
+    query(f"""INSERT INTO meeting_cmmi_assessment_jobs
+      (job_id, time_grain, period_start, dimension_type, batch_id, status, phase, message)
+      VALUES ({sql_lit(job_id)}, {sql_lit(grain)}, {sql_lit(period)}, {sql_lit(dimension)}, {sql_lit(batch_id) if batch_id else 'NULL'}, 'queued', 'queued', '已加入 CMMI 评估队列，等待前序任务完成。')""")
+    ensure_cmmi_worker()
+    CMMI_JOB_QUEUE.put(job_id)
+    return job_id
+
+def enqueue_cmmi_batch(grain, dimension):
+    periods = query(f"SELECT DISTINCT period_start FROM meeting_metric_eav WHERE time_grain={sql_lit(grain)} AND dimension_type='all' ORDER BY period_start")
+    if not periods: raise ValueError('当前时间粒度没有可评价的会议周期。')
+    batch_id = 'cmmi_batch_' + uuid.uuid4().hex
+    jobs = [('cmmi_' + uuid.uuid4().hex, row['period_start']) for row in periods]
+    job_values = ','.join(
+        f"({sql_lit(job_id)},{sql_lit(grain)},{sql_lit(period)},{sql_lit(dimension)},'queued','queued','已加入 CMMI 评估队列，等待前序任务完成。',{sql_lit(batch_id)})"
+        for job_id, period in jobs
+    )
+    query(f"""BEGIN;
+      INSERT INTO meeting_cmmi_assessment_batches (batch_id,time_grain,dimension_type,total_count,status,message)
+      VALUES ({sql_lit(batch_id)},{sql_lit(grain)},{sql_lit(dimension)},{len(jobs)},'queued','已加入全周期 CMMI 3.0 PA 初筛队列。');
+      INSERT INTO meeting_cmmi_assessment_jobs (job_id,time_grain,period_start,dimension_type,status,phase,message,batch_id)
+      VALUES {job_values};
+      COMMIT;""")
+    ensure_cmmi_worker()
+    for job_id, _ in jobs:
+        CMMI_JOB_QUEUE.put(job_id)
+    return batch_id, len(periods)
+
+@app.get('/api/meetings/cmmi-assessment')
+def meeting_cmmi_assessment():
+    grain = request.args.get('grain', 'month')
+    dimension = request.args.get('dimension', 'team')
+    period = request.args.get('period', '')
+    if grain not in {'year', 'quarter', 'month'} or dimension not in {'team', 'project', 'organization'} or not period:
+        return jsonify({'snapshot':None})
+    rows = query(f"""SELECT model_name, assessment, status, request_id, source_metrics, created_at
+      FROM meeting_cmmi_assessment_snapshots WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)} AND dimension_type={sql_lit(dimension)}
+      ORDER BY created_at DESC LIMIT 1""")
+    if rows and isinstance(rows[0].get('source_metrics'), str):
+        try: rows[0]['source_metrics'] = json.loads(rows[0]['source_metrics'])
+        except ValueError: rows[0]['source_metrics'] = {}
+    return jsonify({'snapshot': rows[0] if rows else None})
+
+@app.get('/api/meetings/cmmi-assessment/context')
+def meeting_cmmi_assessment_context():
+    grain = request.args.get('grain', 'month')
+    dimension = request.args.get('dimension', 'team')
+    period = request.args.get('period', '')
+    if grain not in {'year', 'quarter', 'month'} or dimension not in {'team', 'project', 'organization'} or not period:
+        return jsonify({'error':'请先选择有效的评价范围。'}), 400
+    return jsonify({'context':meeting_cmmi_context(grain, dimension, period)})
+
+@app.post('/api/meetings/cmmi-assessment/refresh')
+def refresh_meeting_cmmi_assessment():
+    payload = request.get_json(silent=True) or {}
+    grain = str(payload.get('grain', 'month'))
+    dimension = str(payload.get('dimension', 'team'))
+    period = str(payload.get('period', ''))
+    if grain not in {'year', 'quarter', 'month'} or dimension not in {'team', 'project', 'organization'}:
+        return jsonify({'error':'请先选择有效的时间粒度、比较维度和周期。'}), 400
+    if payload.get('refresh_scope') == 'grain':
+        try:
+            batch_id, total = enqueue_cmmi_batch(grain, dimension)
+            return jsonify({'batch_id':batch_id, 'status':'queued', 'total_count':total, 'message':f'已加入 {total} 个{GRAINS[grain]}周期的 CMMI 3.0 PA 初筛队列。'}), 202
+        except ValueError as error:
+            return jsonify({'error':str(error)}), 400
+    if not period:
+        return jsonify({'error':'请先选择有效的周期。'}), 400
+    job_id = enqueue_cmmi_job(grain, dimension, period)
+    return jsonify({'job_id':job_id, 'status':'queued', 'message':'已加入 CMMI 评估队列。'}), 202
+
+@app.get('/api/meetings/cmmi-assessment/jobs/<job_id>')
+def cmmi_assessment_job(job_id):
+    rows = query(f"""SELECT job_id, status, phase, message, request_id, error_message, created_at, started_at, completed_at
+      FROM meeting_cmmi_assessment_jobs WHERE job_id={sql_lit(job_id)}""")
+    if not rows: return jsonify({'error':'评估任务不存在。'}), 404
+    return jsonify({'job':rows[0]})
+
+@app.get('/api/meetings/cmmi-assessment/batches/<batch_id>')
+def cmmi_assessment_batch(batch_id):
+    rows = query(f"""SELECT b.batch_id,b.time_grain,b.dimension_type,b.total_count,b.status,b.message,
+      count(j.job_id) AS job_count,
+      count(j.job_id) FILTER (WHERE j.status='completed') AS completed_count,
+      count(j.job_id) FILTER (WHERE j.status='failed') AS failed_count,
+      count(j.job_id) FILTER (WHERE j.status='running') AS running_count
+      FROM meeting_cmmi_assessment_batches b LEFT JOIN meeting_cmmi_assessment_jobs j ON j.batch_id=b.batch_id
+      WHERE b.batch_id={sql_lit(batch_id)} GROUP BY b.batch_id""")
+    if not rows: return jsonify({'error':'批量初筛任务不存在。'}), 404
+    batch = rows[0]; completed = int(batch.get('completed_count') or 0); failed = int(batch.get('failed_count') or 0); total = int(batch.get('total_count') or 0); jobs = int(batch.get('job_count') or 0)
+    if jobs != total:
+        batch['status'] = 'failed'
+        batch['message'] = f'批次任务不完整：预期 {total} 个周期，实际创建 {jobs} 个任务。请重新刷新 PA 初筛。'
+    else:
+        batch['status'] = 'completed' if completed + failed >= total else ('running' if int(batch.get('running_count') or 0) else 'queued')
+        batch['message'] = f"已完成 {completed} / {total} 个周期" + (f"，失败 {failed} 个。" if failed else '。')
+    return jsonify({'batch':batch})
+
+@app.post('/api/ai/insight')
+def ai_insight():
+    context=request.get_json(silent=True) or {}
+    return ai_analyze_payload({'context': context})
 
 @app.post("/api/settings/completed-statuses")
 def update_completed_statuses():
@@ -129,4 +1264,4 @@ def update_completed_statuses():
     return jsonify({"completed_statuses": statuses})
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=int(os.getenv("PORT", "5003")), debug=True)
+    app.run(host="127.0.0.1", port=int(os.getenv("PORT", "5003")), debug=False, threaded=True)

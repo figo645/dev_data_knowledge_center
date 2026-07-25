@@ -2,21 +2,23 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Jira 交付效能</title><link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
+  <title>星图 Stella | 交付效能</title><link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}"><link rel="stylesheet" href="{{ url_for('static', filename='dashboard_governance.css') }}"><link rel="stylesheet" href="{{ url_for('static', filename='admin_navigation.css') }}"><link rel="stylesheet" href="{{ url_for('static', filename='theme.css') }}">
 </head>
-<body>
+<body data-default-theme="light">
   <div class="app-shell">
-  <aside class="sidebar" aria-label="主导航"><a class="brand" href="/"><span>JIRA</span> 交付效能</a><nav><a class="nav-item active" aria-current="page" href="/">交付效能看板</a><a class="nav-item" href="/comparison">效能镜像</a><a class="nav-item" href="/sa-rankings">SA 效能排名</a></nav></aside>
+  <aside class="sidebar" aria-label="主导航"><a class="brand" href="/"><strong class="brand-primary">星图</strong><span class="brand-secondary">Stella <i class="brand-mark" aria-hidden="true">*</i></span></a><nav><a class="nav-item active" aria-current="page" href="/">交付效能看板</a><a class="nav-item" href="/comparison">横向排名</a><a class="nav-item" href="/sa-rankings">SA 效能排名</a><a class="nav-item" href="/meetings">沟通管理</a><a class="nav-item" href="/knowledge-assets">产出物</a><a class="nav-item" href="/knowledge-graph">知识图谱</a><a class="nav-item" href="/cmmi-assessment">CMMI 流程评估</a><a class="nav-item" href="/ai-admin">Stella 管理中心</a></nav></aside>
   <div class="app-content">
-  <header><div><p class="eyebrow">JIRA DELIVERY ANALYTICS</p><h1>交付效能看板</h1></div><button id="settings" class="secondary">完成状态配置</button></header>
+  <header><div><p class="eyebrow">STELLA DELIVERY INTELLIGENCE</p><h1>交付效能看板</h1></div><div class="header-actions"><div class="theme-switch" role="group" aria-label="界面主题"><button type="button" data-theme-choice="light">白色</button><button type="button" data-theme-choice="dark">黑暗</button></div><a class="admin-link" href="/ai-admin">Stella</a><button id="settings" class="secondary">完成状态配置</button></div></header>
   <main>
     <section class="filters" aria-label="统计范围筛选"><label>时间粒度<select id="grain"></select></label><label>分析维度<select id="dimension"></select></label><label id="member-label">维度成员<select id="member"></select></label></section>
     <section class="kpis"><article><span>百人天吞吐量</span><strong id="throughput">--</strong><small>完成故事与技术需求 / 完成故事点 x 100</small></article><article><span>百人天缺陷率</span><strong id="defects">--</strong><small>完成缺陷 / 完成故事点 x 100</small></article><article><span>完成故事点</span><strong id="points">--</strong><small>故事与技术需求</small></article><article><span>完成事项</span><strong id="issues">--</strong><small>故事与技术需求</small></article></section>
-    <section class="panel"><div class="section-title"><div><h2 id="trend-title">按完成月份</h2><p>数据来自统一 EAV 指标表，按 Resolved 日期聚合；Sprint 使用其首个完成日期排序。</p></div></div><div class="chart-wrap"><div id="chart" role="img" aria-label="吞吐量和缺陷率趋势图"></div></div></section>
+    <section class="panel"><div class="section-title"><div><h2 id="trend-title">按完成月份</h2><p>数据来自统一 EAV 指标表，按 Resolved 日期聚合；Sprint 使用其首个完成日期排序。</p></div></div><div class="chart-wrap"><button id="ai-dashboard" class="chart-action" title="智能解读" aria-label="智能解读">✦</button><div id="chart" role="img" aria-label="吞吐量和缺陷率趋势图"></div></div></section>
+    <section class="panel delivery-mix-panel"><div class="section-title"><div><p class="plan-eyebrow">PROJECT MANAGEMENT</p><h2>月度完成吞吐量构成</h2><p id="delivery-mix-note">按 Resolved 月份统计已完成交付事项。</p></div></div><div class="chart-wrap plan-chart-wrap"><button id="ai-delivery-mix" class="chart-action" title="智能解读" aria-label="智能解读月度完成吞吐量构成">✦</button><div id="delivery-mix-chart" role="img" aria-label="月度故事与技术需求完成吞吐量堆叠柱状图"></div></div></section>
+    <section class="panel governance-panel"><div class="section-title"><div><p class="governance-eyebrow">GOVERNANCE EVIDENCE</p><h2>产出物累积与沟通节奏</h2><p id="governance-note">按月份观察沟通活动与交付效能的关系，产出物以组织级证据呈现。</p></div></div><div class="chart-wrap governance-chart-wrap"><button id="ai-governance" class="chart-action" title="智能解读" aria-label="智能解读产出物累积与沟通节奏">✦</button><div id="governance-chart" role="img" aria-label="产出物累积、会议数量和交付效能月度趋势图"></div></div></section>
     <section class="panel table-panel"><h2 id="table-title">月度明细</h2><div class="table-wrap"><table><thead><tr><th id="period-heading">完成月份</th><th>完成故事/技术需求</th><th>完成故事点</th><th>完成缺陷</th><th>百人天吞吐量</th><th>百人天缺陷率</th></tr></thead><tbody id="rows"></tbody></table></div></section>
   </main>
   <dialog id="dialog"><form method="dialog"><div class="dialog-title"><h2>完成状态</h2><button class="icon" value="cancel" aria-label="关闭">x</button></div><p>只有这些状态且存在 Resolved 日期的事项会进入统计。</p><textarea id="statuses" rows="7" aria-label="每行一个完成状态"></textarea><div class="actions"><button value="cancel" class="secondary">取消</button><button id="save" value="default">保存配置</button></div></form></dialog>
   </div></div>
-  <script src="{{ url_for('static', filename='echarts.min.js') }}"></script>
-  <script src="{{ url_for('static', filename='dashboard.js') }}"></script>
+  <link rel="stylesheet" href="{{ url_for('static', filename='ai_insights.css') }}"><script src="{{ url_for('static', filename='echarts.min.js') }}"></script><script src="{{ url_for('static', filename='ai_insights.js') }}"></script>
+  <script src="{{ url_for('static', filename='theme.js') }}"></script><script src="{{ url_for('static', filename='dashboard.js') }}"></script>
 </body></html>

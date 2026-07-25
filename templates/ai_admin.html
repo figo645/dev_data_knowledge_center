@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stella 管理中心 | 星图</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='comparison.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='admin_navigation.css') }}"><link rel="stylesheet" href="{{ url_for('static', filename='theme.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='ai_admin.css') }}">
+</head>
+<body data-default-theme="dark">
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="主导航"><a class="brand" href="/"><strong class="brand-primary">星图</strong><span class="brand-secondary">Stella <i class="brand-mark" aria-hidden="true">*</i></span></a><nav><a class="nav-item" href="/">交付效能看板</a><a class="nav-item" href="/comparison">横向排名</a><a class="nav-item" href="/sa-rankings">SA 效能排名</a><a class="nav-item" href="/meetings">沟通管理</a><a class="nav-item" href="/knowledge-assets">产出物</a><a class="nav-item" href="/knowledge-graph">知识图谱</a><a class="nav-item" href="/cmmi-assessment">CMMI 流程评估</a><a class="nav-item active" aria-current="page" href="/ai-admin">Stella 管理中心</a></nav></aside>
+    <div class="app-content">
+      <header class="topbar"><span>Stella 管理中心</span><div class="topbar-actions"><div class="theme-switch" role="group" aria-label="界面主题"><button type="button" data-theme-choice="light">白色</button><button type="button" data-theme-choice="dark">黑暗</button></div><a class="admin-link" href="/">返回工作区</a></div></header>
+      <main>
+        <section class="hero"><p>STELLA OBSERVABILITY AND WORKFLOWS</p><h1>Stella 智能体中心</h1></section>
+        <section class="trend-section"><div class="model-config"><div><h2>模型配置</h2><p>所有智能解读共用此模型设置。Base URL 与 API Key 保持受保护且不会在页面显示。</p><div class="model-fields"><label>当前模型<select id="model-select" aria-label="选择大模型"></select></label><span id="model-config-endpoint">服务：--</span></div><p id="model-config-message" class="health-message" aria-live="polite"></p></div><button id="save-model" class="health-button" type="button">保存模型</button></div></section>
+        <section class="trend-section"><div class="model-config"><div><h2>CMMI 目标等级</h2><p>组织目标用于将每个 Practice Area 的可验证证据映射为目标要求覆盖率；不代表系统对组织作出正式 CMMI 定级。</p><div class="model-fields"><label>目标等级<select id="cmmi-target-level" aria-label="选择 CMMI 目标等级"><option value="3">3 级</option><option value="4">4 级</option><option value="5">5 级</option></select></label><span id="cmmi-target-summary">读取中</span></div><p id="cmmi-target-message" class="health-message" aria-live="polite"></p></div><button id="save-cmmi-target" class="health-button" type="button">保存目标</button></div></section>
+        <section class="trend-section">
+          <div class="health-grid"><div><h2>大模型服务检查</h2><p>仅检查模型服务与模型注册信息，不发起推理请求，不产生 token 消耗。</p><div class="health-details"><span id="model-name">模型：--</span><span id="model-endpoint">服务：--</span><span id="model-last-run">最近推理：--</span></div><p id="model-health-message" class="health-message" aria-live="polite">尚未检查</p></div><button id="check-model" class="health-button" type="button">检查模型服务</button></div>
+        </section>
+        <section class="trend-section"><div class="metric-cards"><article><span>30 日请求</span><strong id="requests">--</strong></article><article><span>30 日 Token</span><strong id="tokens">--</strong></article><article><span>累计耗时</span><strong id="latency">--</strong></article></div><div id="usage-chart" class="chart" role="img" aria-label="模型 token 消耗图"></div></section>
+        <section class="compare-section"><div class="section-header"><div><h2>智能体工作流中心</h2><p>已声明工作流与最近运行记录。</p></div></div><div id="workflow" class="workflow-list"></div></section>
+        <section class="compare-section"><div class="section-header"><div><h2>Token 调用审计</h2></div></div><div class="table-wrap"><table><thead><tr><th>时间</th><th>入口</th><th>模型</th><th>输入</th><th>输出</th><th>总量</th><th>耗时</th><th>状态</th></tr></thead><tbody id="logs"></tbody></table></div></section>
+      </main>
+    </div>
+  </div>
+  <script src="{{ url_for('static', filename='echarts.min.js') }}"></script><script src="{{ url_for('static', filename='theme.js') }}"></script><script src="{{ url_for('static', filename='ai_admin.js') }}"></script>
+</body>
+</html>

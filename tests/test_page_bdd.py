@@ -1,0 +1,378 @@
+"""BDD acceptance contracts for the application shell and page loading boundaries."""
+from pathlib import Path
+import sys
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import app as web_app
+
+
+PAGES = {
+    '/': {'title': '交付效能看板', 'script': 'dashboard.js'},
+    '/comparison': {'title': '横向排名', 'script': 'comparison.js'},
+    '/sa-rankings': {'title': 'SA 效能排名', 'script': 'sa_rankings.js'},
+    '/workforce': {'title': '员工与账户管理', 'script': 'workforce.js'},
+    '/meetings': {'title': '沟通管理', 'script': 'meetings.js'},
+    '/knowledge-assets': {'title': '产出物', 'script': 'knowledge_assets.js'},
+    '/knowledge-graph': {'title': '知识图谱', 'script': 'knowledge_graph.js'},
+    '/cmmi-assessment': {'title': 'CMMI 流程评估', 'script': 'cmmi_assessment.js'},
+    '/ai-admin': {'title': 'Stella 管理中心', 'script': 'ai_admin.js'},
+}
+
+NAVIGATION_ROUTES = (
+    '/', '/comparison', '/sa-rankings', '/meetings', '/knowledge-assets',
+    '/knowledge-graph', '/cmmi-assessment', '/ai-admin',
+)
+
+
+def test_given_an_operational_workspace_page_when_it_uses_a_hero_then_the_title_density_matches_the_delivery_dashboard():
+    theme = (ROOT / 'static' / 'theme.css').read_text()
+
+    assert '.hero h1{margin:4px 0 16px!important;font-size:28px!important' in theme
+    assert '.hero{padding:26px 0 22px!important' in theme
+    for route in ('/comparison', '/sa-rankings', '/meetings', '/knowledge-assets', '/knowledge-graph', '/cmmi-assessment', '/ai-admin'):
+        body = web_app.app.test_client().get(route).get_data(as_text=True)
+        assert 'theme.css' in body
+
+
+def test_given_a_workspace_page_when_the_brand_is_rendered_then_stella_is_the_product_and_agent_identity():
+    for route in PAGES:
+        body = web_app.app.test_client().get(route).get_data(as_text=True)
+        assert '<strong class="brand-primary">星图</strong><span class="brand-secondary">Stella <i class="brand-mark" aria-hidden="true">*</i></span>' in body
+        assert 'AI 管理中心' not in body
+        assert '<span>JIRA</span>' not in body
+    dashboard = web_app.app.test_client().get('/').get_data(as_text=True)
+    assert 'STELLA DELIVERY INTELLIGENCE' in dashboard
+
+
+def test_given_the_workforce_management_page_when_opened_then_people_team_account_and_movement_views_are_available():
+    page = (ROOT / 'templates' / 'workforce.html').read_text()
+    source = (ROOT / 'static' / 'workforce.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+    navigation = (ROOT / 'static' / 'theme.js').read_text()
+
+    assert '人员变化趋势' in page and '团队人员分布' in page and '人员、团队与账户' in page
+    assert 'trendChart' in source and 'teamChart' in source and '/api/workforce?' in source
+    assert "@app.get('/api/workforce')" in backend
+    assert "a[href=\"/workforce\"]" in navigation
+
+
+def test_given_monthly_delivery_signals_when_workforce_is_simulated_then_capacity_and_visible_team_metrics_share_the_same_team_period_key():
+    simulator = (ROOT / 'simulate_workforce.py').read_text()
+    backend = (ROOT / 'app.py').read_text()
+    client = web_app.app.test_client()
+
+    # Given actual delivery facts, the simulation only accepts team/month rows
+    # with completed story points and uses flow/quality as bounded pressure.
+    assert "HAVING coalesce(max(metric_value) FILTER (WHERE metric_key='delivery_completed_story_points'), 0) > 0" in simulator
+    assert 'TARGET_POINTS_PER_PERSON = 12' in simulator
+    assert "if 0 < throughput < 25:" in simulator
+    assert "if defects >= 25:" in simulator
+    # The API joins staff allocation to the same requested grain and period,
+    # returning the efficiency measures used to explain the allocation.
+    assert "INNER JOIN delivery_metrics ON delivery_metrics.team=selected.delivery_team AND delivery_metrics.story_points > 0" in backend
+    assert "time_grain={sql_lit(grain)} AND dimension_type='team' AND period_start={sql_lit(period)}" in backend
+    assert "story_points_per_person" in backend
+    assert "count(DISTINCT selected.employee_id)::numeric AS fte" in backend
+
+    response = client.get('/api/workforce?grain=month')
+    if response.status_code == 200:
+        for team in response.get_json()['teams']:
+            assert float(team['story_points']) > 0
+            assert team['throughput'] is not None
+            assert team['defect_rate'] is not None
+
+
+def test_given_a_workforce_excel_upload_when_a_person_is_added_or_corrected_then_the_template_incremental_import_and_audit_history_are_available():
+    page = (ROOT / 'templates' / 'workforce.html').read_text()
+    source = (ROOT / 'static' / 'workforce.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+    schema = (ROOT / 'meeting_schema.sql').read_text()
+
+    # Given an HR/account worksheet, the page offers both template-led and
+    # drag-and-drop entry points, then renders the retained audit trail.
+    assert 'href="/api/workforce/template"' in page
+    assert 'id="workforce-dropzone"' in page and 'id="workforce-file"' in page
+    assert 'id="import-history-rows"' in page
+    assert "event.dataTransfer.files[0]" in source
+    assert "fetch('/api/workforce/import',{method:'POST',body})" in source
+    assert "fetch('/api/workforce/import-history'" in source
+    # When a row has the same employee and monthly effective date, the import
+    # updates that individual snapshot and records every changed field.
+    assert "assignment_key = (employee_id, str(month))" in backend
+    assert "sheets.get('员工账户导入')" in backend
+    assert "workforce_import_batches" in backend and "workforce_update_logs" in backend
+    assert "@app.post('/api/workforce/import')" in backend
+    assert "@app.get('/api/workforce/import-history')" in backend
+    assert "@app.get('/api/workforce/template')" in backend
+    assert 'CREATE TABLE IF NOT EXISTS workforce_import_batches' in schema
+    assert 'CREATE TABLE IF NOT EXISTS workforce_update_logs' in schema
+    assert 'workforce_simulated_change_history_202604' in schema
+
+
+@pytest.mark.parametrize(('route', 'expectation'), PAGES.items())
+def test_given_a_workspace_page_when_a_user_opens_it_then_the_full_application_shell_is_available(route, expectation):
+    response = web_app.app.test_client().get(route)
+    body = response.get_data(as_text=True)
+
+    assert response.status_code == 200
+    assert expectation['title'] in body
+    assert 'class="sidebar"' in body
+    assert 'data-theme-choice="light"' in body
+    assert 'data-theme-choice="dark"' in body
+    assert 'href="/ai-admin"' in body
+    assert expectation['script'] in body
+    for navigation_route in NAVIGATION_ROUTES:
+        assert f'href="{navigation_route}"' in body
+
+
+def test_given_the_delivery_dashboard_when_the_governance_api_is_missing_then_primary_metrics_remain_the_required_render_path():
+    source = (ROOT / 'static' / 'dashboard.js').read_text()
+
+    assert 'const data = await get(`/api/metrics?${params}`);' in source
+    assert 'const governance = await get(`/api/dashboard-governance?${params}`);' in source
+    assert 'renderGovernanceUnavailable(error);' in source
+    assert '核心交付效能数据仍可正常查看' in source
+    assert 'if (!element) return;' in source
+    assert 'const [data, governance] = await Promise.all' not in source
+
+
+def test_given_the_cross_team_ranking_page_when_rendered_then_it_has_no_time_trend_and_ranks_by_metric_direction():
+    page = (ROOT / 'templates' / 'comparison.html').read_text()
+    source = (ROOT / 'static' / 'comparison.js').read_text()
+
+    assert '时间演进' not in page
+    assert 'trend-chart' not in page
+    assert 'ai-trend' not in page
+    assert 'chartTrend' not in source
+    assert 'const trend =' not in source
+    assert 'meta.highIsBetter ? asNumber(right[key]) - asNumber(left[key]) : asNumber(left[key]) - asNumber(right[key])' in source
+    assert 'const chartRows = [...ordered].reverse();' in source
+
+
+def test_given_the_sa_ranking_when_rendered_then_personal_names_are_masked_and_portfolio_observations_are_visible():
+    page = (ROOT / 'templates' / 'sa_rankings.html').read_text()
+    source = (ROOT / 'static' / 'sa_rankings.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+
+    assert 'architect-cards' in page and 'CMMI 量化观察' in page
+    assert 'architect-detail' in page and 'architect-detail-rows' in page
+    assert 'sa_rankings.css' in page
+    assert "const maskName =" in source
+    assert 'function showArchitectDetail' in source and 'architectDetail.showModal()' in source
+    assert 'team_count' in source and 'meeting_count' in source and 'cmmi_quantitative_score' in source
+    assert 'team_observations AS' in backend and "assignment.sa_name" in backend
+    assert '"portfolios":portfolio_teams' in backend
+    assert 'data.portfolios?.[row.entity_name]' in source
+    assert 'SELECT DISTINCT assignment.sa_name, assignment.delivery_team' in backend
+    assert 'seen_assignments = set()' in backend
+    assert "response.headers['Cache-Control'] = 'no-store, max-age=0'" in backend
+    assert "{ cache: 'no-store' }" in source
+
+
+def test_given_theme_sensitive_graph_and_admin_controls_when_rendered_then_they_use_explicit_contrast_tokens():
+    graph = (ROOT / 'static' / 'knowledge_graph.js').read_text()
+    theme = (ROOT / 'static' / 'theme.css').read_text()
+    insights = (ROOT / 'static' / 'ai_insights.css').read_text()
+
+    assert 'borderColor: theme.surface' in graph
+    assert "document.body.dataset.theme === 'dark' ? '#63777d'" in graph
+    assert 'body[data-theme="light"] .model-fields select{background:var(--surface);color:var(--text)}' in theme
+    assert 'body[data-theme="light"] #team-rows tr:hover{background:#e3f1ef}' in insights
+
+
+def test_given_a_stale_or_incomplete_cmmi_batch_when_polled_then_the_button_is_reenabled_instead_of_polling_forever():
+    source = (ROOT / 'static' / 'cmmi_assessment.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+
+    assert "if (batch.status === 'failed')" in source
+    assert source.count('sessionStorage.removeItem(jobStorageKey()); stopJobPolling();') >= 2
+    assert "count(j.job_id) AS job_count" in backend
+    assert "if jobs != total:" in backend
+    assert '批次任务不完整' in backend
+
+
+def test_given_a_cmmi_batch_when_created_then_all_period_jobs_are_persisted_before_the_worker_starts(monkeypatch):
+    statements = []
+
+    def fixture_query(sql):
+        statements.append(sql)
+        return [{'period_start': '2026-03-01'}, {'period_start': '2026-04-01'}] if 'SELECT DISTINCT period_start' in sql else []
+
+    class Queue:
+        def __init__(self): self.items = []
+        def put(self, value): self.items.append(value)
+
+    queue = Queue()
+    monkeypatch.setattr(web_app, 'query', fixture_query)
+    monkeypatch.setattr(web_app, 'CMMI_JOB_QUEUE', queue)
+    monkeypatch.setattr(web_app, 'CMMI_WORKER_STARTED', True)
+
+    _, total = web_app.enqueue_cmmi_batch('month', 'team')
+
+    assert total == 2
+    assert len(queue.items) == 2
+    assert len(statements) == 2
+    assert 'BEGIN;' in statements[1] and 'COMMIT;' in statements[1]
+    assert 'INSERT INTO meeting_cmmi_assessment_jobs' in statements[1]
+
+
+def test_given_the_cross_team_ranking_when_a_user_compares_teams_then_delivery_communication_and_cmmi_observations_share_one_view():
+    page = (ROOT / 'templates' / 'comparison.html').read_text()
+    source = (ROOT / 'static' / 'comparison.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+
+    assert 'data-metric="communication"' in page
+    assert 'data-metric="cmmi_quantitative"' in page
+    assert "communication: { key: 'meeting_count'" in source
+    assert "cmmi_quantitative: { key: 'cmmi_quantitative_score'" in source
+    assert "FROM meeting_records" in backend
+    assert "FROM cmmi_communication_evidence" in backend
+    assert '不代表 CMMI 成熟度或能力评级' in page
+
+
+def test_given_the_comparison_api_when_team_records_are_loaded_then_communication_and_quantitative_observations_are_returned(monkeypatch):
+    def fixture_query(sql):
+        assert "meeting_metrics AS" in sql
+        assert "communication_evidence AS" in sql
+        return [{
+            'period_start': '2026-04-01', 'period_label': '2026-04', 'team': '团队 A',
+            'throughput': '12.5', 'defects': '1.2', 'meeting_count': '5', 'meeting_hours': '3.5',
+            'cmmi_quantitative_score': '4.1', 'communication_evidence_count': '2',
+            'communication_avg': '4', 'cmmi_quantitative_avg': '4.0',
+        }]
+    monkeypatch.setattr(web_app, 'query', fixture_query)
+
+    response = web_app.app.test_client().get('/api/comparison?grain=month')
+    body = response.get_json()
+
+    assert response.status_code == 200
+    assert body['records'][0]['meeting_count'] == '5'
+    assert body['records'][0]['cmmi_quantitative_score'] == '4.1'
+    assert body['records'][0]['communication_evidence_count'] == '2'
+    assert '不代表 CMMI 成熟度或能力评级' in body['cmmi_notice']
+
+
+def test_given_real_deliverable_evidence_when_the_asset_board_loads_then_distribution_and_dated_trend_data_are_available(monkeypatch):
+    def fixture_query(sql):
+        if 'average_completeness_score' in sql:
+            return [{'asset_count': '8', 'average_completeness_score': '4.2', 'average_traceability_score': '4.1', 'reviewed_count': '6', 'current_baseline_count': '2'}]
+        if 'artifact_name, artifact_type' in sql:
+            return []
+        if "coalesce(nullif(artifact_type,''), '未分类')" in sql:
+            return [{'name': '架构设计', 'value': '4'}]
+        if "coalesce(nullif(project,''), '未归属项目集')" in sql:
+            return [{'name': '项目集 A', 'value': '3'}]
+        if "coalesce(nullif(review_status,''), '未标记')" in sql:
+            return [{'name': '已评审', 'value': '6'}]
+        if "date_trunc('month', evidence_date)" in sql:
+            return [{'period_start': '2026-04-01', 'period_label': '2026-04', 'added_count': '3'}]
+        return []
+    monkeypatch.setattr(web_app, 'query', fixture_query)
+
+    response = web_app.app.test_client().get('/api/knowledge-assets')
+    body = response.get_json()
+    page = (ROOT / 'templates' / 'knowledge_assets.html').read_text()
+    source = (ROOT / 'static' / 'knowledge_assets.js').read_text()
+
+    assert response.status_code == 200
+    assert body['distributions']['type'][0]['name'] == '架构设计'
+    assert body['trend'][0]['period_label'] == '2026-04'
+    assert 'asset-type-chart' in page and 'echarts.min.js' in page
+    assert 'asset-cmmi-chart' in page and '项目集贡献分布' in page
+    assert 'renderDonut' in source and 'renderTrend' in source and 'cmmi_domain' in source
+    assert 'source_date_known=true' in (ROOT / 'app.py').read_text()
+    assert "'MPA', '过程资产管理'" in (ROOT / 'app.py').read_text()
+
+
+def test_given_completed_delivery_when_the_dashboard_loads_then_monthly_throughput_preserves_story_and_technical_mix(monkeypatch):
+    monkeypatch.setattr(web_app, 'selection', lambda: ('month', 'all', '全部', []))
+    def fixture_query(sql):
+        assert 'resolved_at IS NOT NULL' in sql
+        assert "source_type IN ('story','technical_request')" in sql
+        return [{'period_start': '2026-04-01', 'period_label': '2026-04', 'story_completed': '12', 'technical_completed': '4',
+                 'completed_total': '16', 'story_share_percent': '75', 'technical_share_percent': '25'}]
+    monkeypatch.setattr(web_app, 'query', fixture_query)
+
+    response = web_app.app.test_client().get('/api/dashboard-delivery-mix?grain=month&dimension=all&value=%E5%85%A8%E9%83%A8')
+    page = (ROOT / 'templates' / 'dashboard.html').read_text()
+    source = (ROOT / 'static' / 'dashboard.js').read_text()
+
+    assert response.status_code == 200
+    assert response.get_json()['periods'][0]['story_share_percent'] == '75'
+    assert 'delivery-mix-chart' in page and 'ai-delivery-mix' in page
+    assert "name: '故事'" in source and "name: '技术需求'" in source
+    assert 'dashboard-plan-completion' not in source
+    assert '#delivery-mix-chart{width:100%;height:100%}' in (ROOT / 'static' / 'dashboard_governance.css').read_text()
+
+
+def test_given_an_older_template_when_an_optional_chart_action_is_not_present_then_shared_ai_binding_is_a_noop():
+    source = (ROOT / 'static' / 'ai_insights.js').read_text()
+
+    assert 'if (!button) return;' in source
+
+
+def test_given_the_current_backend_when_the_governance_trend_is_requested_then_its_api_contract_is_available(monkeypatch):
+    monkeypatch.setattr(web_app, 'selection', lambda: ('month', 'all', '全部', []))
+    def fixture_query(sql):
+        if 'FROM metric_eav' in sql:
+            return [{'period_start': '2026-04-01', 'period_label': '2026-04', 'throughput': '12.5', 'defects': '1.2'}]
+        if 'FROM meeting_metric_eav' in sql:
+            return [{'period_start': '2026-04-01', 'meeting_count': '8'}]
+        if 'source_date_known=true' in sql:
+            return []
+        if 'source_date_known=false' in sql:
+            return [{'asset_count': '40'}]
+        return []
+    monkeypatch.setattr(web_app, 'query', fixture_query)
+    response = web_app.app.test_client().get('/api/dashboard-governance?grain=month&dimension=all&value=%E5%85%A8%E9%83%A8')
+
+    assert response.status_code == 200
+
+
+def test_given_quarter_or_year_dashboard_grain_when_governance_is_requested_then_monthly_assets_are_aggregated_to_that_grain(monkeypatch):
+    selected = {'grain': 'quarter'}
+    monkeypatch.setattr(web_app, 'selection', lambda: (selected['grain'], 'all', '全部', []))
+
+    def fixture_query(sql):
+        if 'meeting_metric_eav' in sql:
+            assert "time_grain='quarter'" in sql
+            return [{'period_start': '2026-04-01', 'meeting_count': '18'}]
+        if 'FROM metric_eav' in sql:
+            assert "time_grain='quarter'" in sql
+            return [{'period_start': '2026-04-01', 'period_label': '2026 Q2', 'throughput': '24', 'defects': '8'}]
+        if 'date_trunc' in sql and 'cmmi_deliverable_evidence' in sql:
+            assert "date_trunc('quarter', evidence_date)" in sql
+            return [{'period_start': '2026-04-01', 'asset_count': '6'}]
+        if 'source_date_known=false' in sql:
+            return [{'asset_count': '40'}]
+        return []
+
+    monkeypatch.setattr(web_app, 'query', fixture_query)
+    response = web_app.app.test_client().get('/api/dashboard-governance?grain=quarter&dimension=all&value=%E5%85%A8%E9%83%A8')
+    payload = response.get_json()
+
+    assert response.status_code == 200
+    assert payload['grain'] == 'quarter'
+    assert payload['periods'][0]['meeting_count'] == '18'
+    assert payload['periods'][0]['dated_asset_cumulative'] == 6
+    assert '月度数据按季度聚合' in payload['asset_note']
+    body = response.get_json()
+    assert {'periods', 'asset_note', 'scope_label'} <= body.keys()
+
+
+@pytest.mark.parametrize(('asset', 'marker'), (
+    ('static/theme.js', 'themechange'),
+    ('static/dashboard.js', 'renderGovernanceUnavailable'),
+    ('static/comparison.js', 'echarts'),
+    ('static/sa_rankings.js', 'echarts'),
+    ('static/meetings.js', 'echarts'),
+    ('static/knowledge_assets.js', '/api/knowledge-assets'),
+    ('static/knowledge_graph.js', '/api/knowledge-graph'),
+    ('static/cmmi_assessment.js', '/api/meetings/cmmi-assessment'),
+    ('static/ai_admin.js', '/api/admin/llm-usage'),
+))
+def test_given_a_page_module_when_built_then_its_required_client_contract_is_present(asset, marker):
+    assert marker in (ROOT / asset).read_text()
