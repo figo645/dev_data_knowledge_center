@@ -16,23 +16,29 @@
         <section class="overview-intro" aria-labelledby="overview-title">
           <p class="overview-kicker">STELLA ORGANIZATIONAL INTELLIGENCE</p>
           <h1 id="overview-title">用一张星图，看见研发组织的运行方式。</h1>
-          <p>星图将交付效能、组织治理、运行治理和知识证据连接为可追溯的管理视图，让团队、架构师与管理者在同一套事实基础上持续改进。</p>
+          <p>星图把分散的交付、协作、运行和知识证据汇聚为 PMO 治理闭环：先还原事实，再识别信号，进入判断、行动与复盘。</p>
         </section>
 
-        <section class="constellation" aria-label="Stella 平台能力架构图">
-          <p class="constellation-label">CAPABILITY CONSTELLATION · 点击节点进入工作区</p>
-          <div class="orbit-line orbit-top" aria-hidden="true"></div><div class="orbit-line orbit-bottom" aria-hidden="true"></div><div class="orbit-line orbit-left" aria-hidden="true"></div><div class="orbit-line orbit-right" aria-hidden="true"></div>
-          <a class="constellation-node central-node" href="/cmmi-assessment"><span class="node-code">STELLA</span><strong>组织效能中枢</strong><small>指标 · 证据 · 智能体</small></a>
-          <a class="constellation-node node-delivery" href="/delivery-efficiency"><span class="node-code">01</span><strong>交付效能</strong><small>吞吐量与缺陷率</small></a>
-          <a class="constellation-node node-ranking" href="/comparison"><span class="node-code">02</span><strong>横向排名</strong><small>团队与项目集比较</small></a>
-          <a class="constellation-node node-governance" href="/meetings"><span class="node-code">03</span><strong>组织治理</strong><small>沟通、人员与产出物</small></a>
-          <a class="constellation-node node-knowledge" href="/knowledge-graph"><span class="node-code">04</span><strong>知识图谱</strong><small>证据向量与关系</small></a>
-          <a class="constellation-node node-operations" href="/ops-tickets"><span class="node-code">05</span><strong>运行治理</strong><small>运维、DevOps 与发布</small></a>
-          <a class="constellation-node node-agents" href="/ai-admin?panel=workflows"><span class="node-code">06</span><strong>智能体工作流</strong><small>模型、队列与审计</small></a>
+        <section class="architecture-board" aria-label="Stella AI-Native PMO 治理架构">
+          <div class="architecture-heading"><p class="architecture-label">AI-NATIVE PMO GOVERNANCE ARCHITECTURE</p><span>点击任一能力卡进入对应工作区</span></div>
+          <div class="architecture-layer evidence-layer">
+            <div class="layer-label"><span>01</span><div><strong>数据与证据</strong><small>统一事实层</small></div></div>
+            <a class="architecture-card" href="/delivery-efficiency"><span class="card-code">EFFICIENCY</span><strong>研发效能</strong><small>吞吐量、缺陷率、容量与团队比较</small></a>
+            <a class="architecture-card" href="/meetings"><span class="card-code">COLLABORATION</span><strong>协作与过程</strong><small>会议治理、产出物与 CMMI 过程证据</small></a>
+            <a class="architecture-card" href="/ops-tickets"><span class="card-code">OPERATIONS</span><strong>运行与发布</strong><small>运维、DevOps 工单与 CAB 发布记录</small></a>
+            <a class="architecture-card" href="/knowledge-graph"><span class="card-code">KNOWLEDGE</span><strong>知识证据</strong><small>向量化内容、关系和可追溯来源</small></a>
+          </div>
+          <a class="governance-core" href="/pmo-command"><div><span class="core-code">STELLA GOVERNANCE OS</span><h2>PMO 治理闭环</h2><p>把多源事实转化为有边界的洞察、判断、行动与复盘。</p></div><ol aria-label="PMO 治理闭环步骤"><li>事实</li><li>洞察</li><li>判断</li><li>行动</li><li>复盘</li></ol><span class="core-action">进入项目状态</span></a>
+          <div class="architecture-layer workspace-layer">
+            <div class="layer-label"><span>02</span><div><strong>治理工作区</strong><small>从信号到闭环</small></div></div>
+            <a class="architecture-card emphasis-card" href="/pmo-command"><span class="card-code">COMMAND</span><strong>项目状态</strong><small>跨项目状态汇总、事实分层与管理视图</small></a>
+            <a class="architecture-card emphasis-card" href="/risk-actions"><span class="card-code">ACTION</span><strong>风险与行动</strong><small>候选信号、来源证据、核验与派发</small></a>
+            <a class="architecture-card emphasis-card" href="/ai-admin?panel=workflows"><span class="card-code">AGENTS</span><strong>智能体工作流</strong><small>模型、队列、Token 和执行过程审计</small></a>
+          </div>
         </section>
 
         <section class="purpose-grid" aria-label="平台愿景与核心能力">
-          <article><span>VISION</span><h2>从指标汇报走向组织学习</h2><p>不只呈现结果，更保留影响结果的过程、沟通、资产和运营证据，使改进建议可验证、可跟踪。</p></article>
+          <article><span>VISION</span><h2>从信息噪音走向治理闭环</h2><p>不只呈现结果，更保留影响结果的过程、沟通、资产和运营证据，使改进建议可验证、可跟踪。</p></article>
           <article><span>ONE FACT BASE</span><h2>统一的研发运营事实层</h2><p>通过 EAV 指标模型、组织映射与时间维度，连接团队、项目集、架构师和组织级证据。</p></article>
           <article><span>AI WITH BOUNDARIES</span><h2>可解释的智能分析</h2><p>每次模型调用、Token 消耗与工作流节点均可审计；AI 只做基于当前证据的判断与待验证假设。</p></article>
         </section>

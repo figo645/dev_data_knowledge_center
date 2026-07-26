@@ -11,6 +11,8 @@ import app as web_app
 
 PAGES = {
     '/': {'title': '星图总览', 'script': 'theme.js'},
+    '/pmo-command': {'title': '项目状态智能汇总', 'script': 'pmo_command.js'},
+    '/risk-actions': {'title': '风险与行动中心', 'script': 'risk_actions.js'},
     '/delivery-efficiency': {'title': '交付效能看板', 'script': 'dashboard.js'},
     '/comparison': {'title': '横向排名', 'script': 'comparison.js'},
     '/sa-rankings': {'title': 'SA 效能排名', 'script': 'sa_rankings.js'},
@@ -28,7 +30,7 @@ PAGES = {
 }
 
 NAVIGATION_ROUTES = (
-    '/', '/delivery-efficiency', '/comparison', '/sa-rankings', '/meetings', '/knowledge-assets',
+    '/', '/pmo-command', '/risk-actions', '/delivery-efficiency', '/comparison', '/sa-rankings', '/meetings', '/knowledge-assets',
     '/knowledge-graph', '/cmmi-assessment',
 )
 
@@ -47,7 +49,7 @@ def test_given_any_workspace_when_the_navigation_is_loaded_then_the_user_sees_a_
     navigation = (ROOT / 'static' / 'theme.js').read_text()
     styles = (ROOT / 'static' / 'theme.css').read_text()
 
-    for group in ('平台总览', '交付效能', '组织治理', '知识管理', '运行治理', '系统控制'):
+    for group in ('平台总览', 'PMO 指挥台', '协作与过程治理', '研发效能洞察', '运行与发布治理', '知识与智能体', '组织与账户基线', '系统控制'):
         assert f"label:'{group}'" in navigation
     for route in ('/workforce', '/workforce/teams', '/workforce/accounts', '/ops-tickets', '/devops-tickets', '/cab-releases'):
         assert f"['{route}'" in navigation
@@ -60,8 +62,9 @@ def test_given_any_workspace_when_the_navigation_is_loaded_then_the_user_sees_a_
     assert '.nav-group.is-collapsed .nav-subitems' in styles
     assert '.sidebar{position:static!important;height:auto!important;align-self:start}' in styles
     assert '.grouped-navigation .nav-item{position:relative;padding:7px 10px 7px 20px;font-size:12px}' in styles
-    assert "{ id:'knowledge', label:'知识管理', items:[['/knowledge-graph','知识图谱']] }" in navigation
-    assert "{ id:'operations', label:'运行治理', items:[['/ops-tickets','运维工单'],['/devops-tickets','DevOps 工单'],['/cab-releases','发布治理']] }" in navigation
+    assert "{ id:'pmo', label:'PMO 指挥台', items:[['/pmo-command','项目状态'],['/risk-actions','风险与行动']] }" in navigation
+    assert "{ id:'knowledge', label:'知识与智能体', items:[['/knowledge-graph','知识图谱'],['/ai-admin?panel=workflows','智能体工作流']] }" in navigation
+    assert "{ id:'operations', label:'运行与发布治理', items:[['/ops-tickets','运维工单'],['/devops-tickets','DevOps 工单'],['/cab-releases','发布治理']] }" in navigation
 
 
 def test_given_a_system_control_subpage_when_it_is_opened_then_only_its_matching_operational_panel_is_shown():
@@ -86,18 +89,48 @@ def test_given_a_workspace_page_when_the_brand_is_rendered_then_stella_is_the_pr
     assert 'STELLA ORGANIZATIONAL INTELLIGENCE' in overview
 
 
-def test_given_a_user_opens_the_homepage_when_the_stella_constellation_is_rendered_then_every_capability_node_is_a_direct_workspace_link():
+def test_given_a_user_opens_the_homepage_when_the_stella_architecture_is_rendered_then_every_capability_card_is_a_direct_workspace_link():
     page = (ROOT / 'templates' / 'stella_overview.html').read_text()
     styles = (ROOT / 'static' / 'stella_overview.css').read_text()
 
-    assert 'Stella 平台能力架构图' in page
-    for target in ('/delivery-efficiency', '/comparison', '/meetings', '/knowledge-graph', '/ops-tickets', '/ai-admin?panel=workflows'):
+    assert 'Stella AI-Native PMO 治理架构' in page
+    for target in ('/pmo-command', '/risk-actions', '/meetings', '/knowledge-graph', '/ops-tickets', '/delivery-efficiency'):
         assert f'href="{target}"' in page
-    assert 'CAPABILITY CONSTELLATION' in page and '从指标汇报走向组织学习' in page
-    assert '.constellation-node:focus-visible' in styles
-    assert "grid-template-areas:'delivery . ranking' 'governance center agents' 'knowledge . operations'" in styles
-    assert '.orbit-line{display:none}' in styles
+    assert 'AI-NATIVE PMO GOVERNANCE ARCHITECTURE' in page and '从信息噪音走向治理闭环' in page
+    assert 'PMO 治理闭环' in page and '事实</li><li>洞察</li><li>判断</li><li>行动</li><li>复盘' in page
+    assert '.architecture-card:focus-visible' in styles
+    assert '.architecture-layer{display:grid;grid-template-columns:148px repeat(4,minmax(0,1fr))' in styles
+    assert '.constellation' not in styles and 'orbit-line' not in page
     assert 'linear-gradient' not in styles
+
+
+def test_given_a_pmo_user_when_the_command_center_is_opened_then_cross_system_facts_are_kept_separate_from_governance_judgement():
+    page = (ROOT / 'templates' / 'pmo_command.html').read_text()
+    source = (ROOT / 'static' / 'pmo_command.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+
+    assert '项目状态智能汇总' in page and '事实信号' in page and '待验证' in page
+    assert '风险与行动中心' in page and 'project-health-chart' in page
+    assert "@app.get('/pmo-command')" in backend
+    assert "@app.get('/api/pmo-command')" in backend
+    assert "fetch('/api/pmo-command')" in source
+    assert '所有事项均为跨系统事实信号形成的治理候选项' in backend
+    assert 'PMO_SIGNAL_CACHE_TTL_SECONDS = 60' in backend
+    assert 'One database round-trip keeps the command center responsive' in backend
+
+
+def test_given_pmo_evidence_signals_when_a_manager_opens_the_action_center_then_each_candidate_has_source_facts_and_a_verification_boundary():
+    page = (ROOT / 'templates' / 'risk_actions.html').read_text()
+    source = (ROOT / 'static' / 'risk_actions.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+
+    assert '风险与行动中心' in page and '待验证判断' in source and '建议动作' in source
+    assert '打开来源工作区' in source and '候选项由透明规则汇聚' in page
+    assert "@app.get('/risk-actions')" in backend
+    assert "@app.get('/api/risk-actions')" in backend
+    assert "fetch('/api/risk-actions')" in source
+    for source_name in ('研发效能', '会议治理', '运维工单', 'DevOps 工单', '发布治理'):
+        assert source_name in backend
 
 
 def test_given_the_workforce_management_page_when_opened_then_people_team_account_and_movement_views_are_available():

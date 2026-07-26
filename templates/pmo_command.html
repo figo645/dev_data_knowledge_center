@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>星图 Stella | 项目状态</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}"><link rel="stylesheet" href="{{ url_for('static', filename='theme.css') }}"><link rel="stylesheet" href="{{ url_for('static', filename='pmo_command.css') }}">
+</head>
+<body data-default-theme="light">
+  <div class="app-shell"><aside class="sidebar" aria-label="主导航"><a class="brand" href="/"><strong class="brand-primary">星图</strong><span class="brand-secondary">Stella <i class="brand-mark" aria-hidden="true">*</i></span></a><nav><a class="nav-item active" href="/pmo-command">项目状态</a></nav></aside>
+    <div class="app-content"><header><div><p class="eyebrow">PMO COMMAND CENTER</p><h1>项目状态智能汇总</h1></div><div class="header-actions"><div class="theme-switch" role="group" aria-label="界面主题"><button type="button" data-theme-choice="light">白色</button><button type="button" data-theme-choice="dark">黑暗</button></div><a class="admin-link" href="/ai-admin">Stella</a></div></header>
+      <main class="pmo-main">
+        <section class="command-intro"><div><p class="section-kicker">治理闭环 · 事实优先</p><h2>把分散状态转化为可判断、可追溯的管理信号。</h2><p id="pmo-periods">正在读取交付、协作、运行与发布证据…</p></div><a class="primary-link" href="/risk-actions">进入风险与行动中心</a></section>
+        <section class="command-kpis" aria-label="治理状态总览"><article><span>项目集信号</span><strong id="project-count">--</strong><small>当前交付事实范围</small></article><article><span>治理候选项</span><strong id="attention-count">--</strong><small>待 PMO 判断或派发</small></article><article><span>高优先级信号</span><strong id="risk-count">--</strong><small>需优先核验的运行或发布事项</small></article><article><span>沟通记录</span><strong id="meeting-count">--</strong><small>当前月度团队会议聚合</small></article></section>
+        <section class="evidence-legend" aria-label="信号判读边界"><article><span class="fact-dot"></span><div><strong>事实信号</strong><p>来自已导入系统的指标、会议、工单或发布记录。</p></div></article><article><span class="attention-dot"></span><div><strong>治理关注</strong><p>按透明规则触发，提示 PMO 需要判断优先级和责任边界。</p></div></article><article><span class="verify-dot"></span><div><strong>待验证</strong><p>AI 或规则假设必须回到原始证据、责任人和时间线确认。</p></div></article></section>
+        <section class="command-grid"><section class="panel project-panel"><div class="section-title"><div><p class="section-kicker">PROJECT FACTS</p><h2>项目状态事实层</h2><p>按当前可用月份聚合的交付吞吐量、缺陷率与完成故事点。</p></div><a href="/delivery-efficiency">交付效能</a></div><div id="project-health-chart" class="chart" role="img" aria-label="项目集交付信号图"></div><div class="table-wrap"><table><thead><tr><th>项目集</th><th>吞吐量</th><th>缺陷率</th><th>完成故事点</th></tr></thead><tbody id="project-rows"></tbody></table></div></section>
+          <section class="panel signal-panel"><div class="section-title"><div><p class="section-kicker">GOVERNANCE QUEUE</p><h2>最新治理关注</h2><p>只呈现来源事实和下一步，进入行动中心完成判断。</p></div><a href="/risk-actions">查看全部</a></div><div id="signal-preview" class="signal-list"></div></section></section>
+        <section class="panel meeting-panel"><div class="section-title"><div><p class="section-kicker">COLLABORATION SIGNALS</p><h2>团队协作观察</h2><p>会议治理数据用于识别覆盖缺口，不代表 CMMI 等级或正式评价。</p></div><a href="/meetings">会议治理</a></div><div class="team-observation-grid" id="meeting-teams"></div></section>
+      </main></div></div>
+  <script src="{{ url_for('static', filename='echarts.min.js') }}"></script><script src="{{ url_for('static', filename='theme.js') }}"></script><script src="{{ url_for('static', filename='pmo_command.js') }}"></script>
+</body></html>

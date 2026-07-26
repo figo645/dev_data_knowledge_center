@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import threading
+import time
 import uuid
 import re
 from queue import Queue
@@ -54,6 +55,9 @@ KNOWLEDGE_REFRESH_WORKER_STARTED = False
 KNOWLEDGE_RELATION_QUEUE = Queue()
 KNOWLEDGE_RELATION_LOCK = threading.Lock()
 KNOWLEDGE_RELATION_WORKER_STARTED = False
+PMO_SIGNAL_CACHE = {'created_at': 0, 'value': None}
+PMO_SIGNAL_CACHE_LOCK = threading.Lock()
+PMO_SIGNAL_CACHE_TTL_SECONDS = 60
 
 def sql_lit(value):
     return "'" + str(value).replace("'", "''") + "'"
@@ -503,6 +507,14 @@ def selection():
 def stella_overview():
     return render_template("stella_overview.html")
 
+@app.get('/pmo-command')
+def pmo_command():
+    return render_template('pmo_command.html')
+
+@app.get('/risk-actions')
+def risk_actions():
+    return render_template('risk_actions.html')
+
 @app.get("/delivery-efficiency")
 def dashboard():
     return render_template("dashboard.html")
@@ -550,6 +562,131 @@ def devops_tickets():
 @app.get('/cab-releases')
 def cab_releases():
     return render_template('cab_releases.html')
+
+def _number(value):
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+def pmo_signal_data():
+    """Read-only governance signals assembled from the existing evidence layers.
+
+    The returned records intentionally distinguish source facts from governance
+    attention. They are candidates for PMO review, never an inferred incident
+    or a formal compliance conclusion.
+    """
+    now = time.monotonic()
+    with PMO_SIGNAL_CACHE_LOCK:
+        cached = PMO_SIGNAL_CACHE.get('value')
+        if cached and now - PMO_SIGNAL_CACHE['created_at'] < PMO_SIGNAL_CACHE_TTL_SECONDS:
+            return cached
+
+    # One database round-trip keeps the command center responsive even when the
+    # local psql bridge has noticeable connection setup latency.
+    rows = query("""WITH periods AS (
+      SELECT (SELECT max(period_start) FROM metric_eav WHERE time_grain='month' AND dimension_type='project') AS delivery,
+        (SELECT max(period_start) FROM meeting_metric_eav WHERE time_grain='month' AND dimension_type='team') AS meetings,
+        (SELECT max(period_start) FROM ops_ticket_eav WHERE time_grain='month' AND dimension_type='resolution_group') AS ops,
+        (SELECT max(period_start) FROM devops_ticket_eav WHERE time_grain='month' AND dimension_type='project') AS devops,
+        (SELECT max(period_start) FROM cab_release_ticket_eav WHERE time_grain='month' AND dimension_type='submit_team') AS releases
+    ), projects AS (SELECT dimension_value AS name,
+      max(metric_value) FILTER (WHERE metric_key='throughput_per_100_story_points') AS throughput,
+      max(metric_value) FILTER (WHERE metric_key='defect_rate_per_100_story_points') AS defect_rate,
+      max(metric_value) FILTER (WHERE metric_key='delivery_completed_story_points') AS story_points,
+      max(metric_value) FILTER (WHERE metric_key='delivery_completed_count') AS completed_count
+      FROM metric_eav, periods WHERE time_grain='month' AND dimension_type='project' AND period_start=periods.delivery GROUP BY dimension_value
+    ), meeting_teams AS (SELECT dimension_value AS name,
+      max(metric_value) FILTER (WHERE metric_key='meeting_count') AS meeting_count,
+      max(metric_value) FILTER (WHERE metric_key='compliance_rate') AS compliance_rate,
+      max(metric_value) FILTER (WHERE metric_key='action_item_count') AS action_item_count
+      FROM meeting_metric_eav, periods WHERE time_grain='month' AND dimension_type='team' AND period_start=periods.meetings GROUP BY dimension_value
+    ), ops_groups AS (SELECT dimension_value AS name,
+      max(metric_value) FILTER (WHERE metric_key='ticket_count') AS ticket_count,
+      max(metric_value) FILTER (WHERE metric_key='overdue_count') AS overdue_count,
+      max(metric_value) FILTER (WHERE metric_key='active_count') AS active_count
+      FROM ops_ticket_eav, periods WHERE time_grain='month' AND dimension_type='resolution_group' AND period_start=periods.ops GROUP BY dimension_value
+      HAVING max(metric_value) FILTER (WHERE metric_key='overdue_count') > 0
+    ), devops_projects AS (SELECT dimension_value AS name,
+      max(metric_value) FILTER (WHERE metric_key='ticket_count') AS ticket_count,
+      max(metric_value) FILTER (WHERE metric_key='active_count') AS active_count,
+      max(metric_value) FILTER (WHERE metric_key='critical_count') AS critical_count
+      FROM devops_ticket_eav, periods WHERE time_grain='month' AND dimension_type='project' AND period_start=periods.devops GROUP BY dimension_value
+      HAVING max(metric_value) FILTER (WHERE metric_key='active_count') > 0
+    ), release_teams AS (SELECT dimension_value AS name,
+      max(metric_value) FILTER (WHERE metric_key='release_count') AS release_count,
+      max(metric_value) FILTER (WHERE metric_key='rejected_count') AS rejected_count,
+      max(metric_value) FILTER (WHERE metric_key='pending_count') AS pending_count
+      FROM cab_release_ticket_eav, periods WHERE time_grain='month' AND dimension_type='submit_team' AND period_start=periods.releases GROUP BY dimension_value
+      HAVING max(metric_value) FILTER (WHERE metric_key='rejected_count') > 0 OR max(metric_value) FILTER (WHERE metric_key='pending_count') > 0
+    ) SELECT json_build_object('delivery',delivery,'meetings',meetings,'ops',ops,'devops',devops,'releases',releases)::text AS periods,
+      coalesce((SELECT json_agg(projects ORDER BY defect_rate DESC NULLS LAST, completed_count DESC)::text FROM projects),'[]') AS projects,
+      coalesce((SELECT json_agg(meeting_teams ORDER BY compliance_rate ASC NULLS LAST)::text FROM meeting_teams),'[]') AS meeting_teams,
+      coalesce((SELECT json_agg(ops_groups ORDER BY overdue_count DESC NULLS LAST)::text FROM ops_groups),'[]') AS ops_groups,
+      coalesce((SELECT json_agg(devops_projects ORDER BY critical_count DESC NULLS LAST, active_count DESC)::text FROM devops_projects),'[]') AS devops_projects,
+      coalesce((SELECT json_agg(release_teams ORDER BY rejected_count DESC NULLS LAST, pending_count DESC NULLS LAST)::text FROM release_teams),'[]') AS release_teams
+      FROM periods""")
+    raw = rows[0] if rows else {}
+    periods = json.loads(raw.get('periods') or '{}')
+    projects = json.loads(raw.get('projects') or '[]')
+    meeting_teams = json.loads(raw.get('meeting_teams') or '[]')
+    ops_groups = json.loads(raw.get('ops_groups') or '[]')
+    devops_projects = json.loads(raw.get('devops_projects') or '[]')
+    release_teams = json.loads(raw.get('release_teams') or '[]')
+
+    candidates = []
+    nonzero_defects = [_number(item.get('defect_rate')) for item in projects if _number(item.get('defect_rate')) > 0]
+    defect_baseline = sum(nonzero_defects) / len(nonzero_defects) if nonzero_defects else 0
+    for row in projects:
+        rate = _number(row.get('defect_rate'))
+        if rate > 0 and rate >= max(10, defect_baseline * 1.35):
+            candidates.append({'id':f"delivery:{row['name']}", 'severity':'attention', 'source':'研发效能', 'scope':row['name'],
+                'title':'缺陷率高于当前项目集基准', 'facts':f"缺陷率 {rate:.2f}；完成故事点 {_number(row.get('story_points')):.0f}。",
+                'hypothesis':'需结合缺陷关闭口径、版本节奏与需求变更核查质量压力来源。', 'next_step':'复核高缺陷事项与最近发布、需求变更的关联。', 'href':'/delivery-efficiency', 'status':'待判断'})
+    for row in meeting_teams:
+        compliance = _number(row.get('compliance_rate'))
+        if compliance and compliance < 85:
+            candidates.append({'id':f"meeting:{row['name']}", 'severity':'attention', 'source':'会议治理', 'scope':row['name'],
+                'title':'沟通治理记录存在覆盖缺口', 'facts':f"合规观察 {compliance:.2f}%；会议 {_number(row.get('meeting_count')):.0f} 场；行动项 {_number(row.get('action_item_count')):.0f} 个。",
+                'hypothesis':'可能存在纪要、行动责任或关闭记录未完整沉淀。', 'next_step':'抽查会议纪要与行动项责任人、截止日期和关闭依据。', 'href':'/meetings', 'status':'待验证'})
+    for row in ops_groups[:8]:
+        candidates.append({'id':f"ops:{row['name']}", 'severity':'risk', 'source':'运维工单', 'scope':row['name'],
+            'title':'解决组存在逾期工单', 'facts':f"逾期 {_number(row.get('overdue_count')):.0f}；处理中 {_number(row.get('active_count')):.0f}；本期工单 {_number(row.get('ticket_count')):.0f}。",
+            'hypothesis':'需由责任组确认是否为资源瓶颈、依赖阻塞或工单状态滞后。', 'next_step':'核对逾期工单负责人、预计恢复时间与升级路径。', 'href':'/ops-tickets', 'status':'待派发'})
+    for row in devops_projects[:8]:
+        critical = _number(row.get('critical_count'))
+        active = _number(row.get('active_count'))
+        if critical > 0 or active >= 3:
+            candidates.append({'id':f"devops:{row['name']}", 'severity':'risk' if critical else 'attention', 'source':'DevOps 工单', 'scope':row['name'],
+                'title':'存在未关闭的运行交付事项', 'facts':f"处理中 {active:.0f}；高优先级 {critical:.0f}；本期工单 {_number(row.get('ticket_count')):.0f}。",
+                'hypothesis':'需要确认事项是否影响近期交付承诺或发布窗口。', 'next_step':'在项目周例会确认负责人、目标日期与依赖项。', 'href':'/devops-tickets', 'status':'待判断'})
+    for row in release_teams[:8]:
+        rejected, pending = _number(row.get('rejected_count')), _number(row.get('pending_count'))
+        candidates.append({'id':f"release:{row['name']}", 'severity':'risk' if rejected else 'attention', 'source':'发布治理', 'scope':row['name'],
+            'title':'发布审批存在待处理或拒绝记录', 'facts':f"拒绝 {rejected:.0f}；待审批 {pending:.0f}；本期发布 {_number(row.get('release_count')):.0f}。",
+            'hypothesis':'可能需要补齐发布准入材料、审批意见或窗口协调信息。', 'next_step':'检查 CAB 审批意见，并明确下一次提交前的补证责任。', 'href':'/cab-releases', 'status':'待派发'})
+    priority = {'risk': 0, 'attention': 1}
+    candidates.sort(key=lambda item: (priority.get(item['severity'], 2), item['source'], item['scope']))
+    result = {'periods':periods, 'projects':projects, 'meeting_teams':meeting_teams, 'candidates':candidates,
+              'notice':'所有事项均为跨系统事实信号形成的治理候选项；需由 PMO 或责任人判断、派发和验证后才可关闭。'}
+    with PMO_SIGNAL_CACHE_LOCK:
+        PMO_SIGNAL_CACHE.update({'created_at': time.monotonic(), 'value': result})
+    return result
+
+@app.get('/api/pmo-command')
+def pmo_command_data():
+    signals = pmo_signal_data()
+    projects = signals['projects']
+    candidate_count = len(signals['candidates'])
+    return jsonify({'periods':signals['periods'], 'projects':projects[:12], 'meeting_teams':signals['meeting_teams'][:12],
+        'candidate_preview':signals['candidates'][:6], 'summary':{'project_count':len(projects), 'attention_count':candidate_count,
+        'risk_count':sum(1 for item in signals['candidates'] if item['severity']=='risk'),
+        'meeting_count':sum(_number(item.get('meeting_count')) for item in signals['meeting_teams'])}, 'notice':signals['notice']})
+
+@app.get('/api/risk-actions')
+def risk_action_data():
+    signals = pmo_signal_data()
+    return jsonify({'periods':signals['periods'], 'items':signals['candidates'], 'notice':signals['notice']})
 
 @app.get('/api/cab-releases')
 def cab_release_data():

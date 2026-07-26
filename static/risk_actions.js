@@ -1,0 +1,9 @@
+const riskState = { filter:'all', items:[] };
+const escapeRisk = (value) => String(value ?? '--').replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
+function labelRisk(value) { return value === 'risk' ? '优先核验' : '治理关注'; }
+function renderRisks() {
+  const rows = riskState.items.filter(item => riskState.filter === 'all' || item.severity === riskState.filter);
+  document.querySelector('#action-items').innerHTML = rows.length ? rows.map(item => `<article class="action-item ${item.severity}"><div class="action-title"><span class="severity-chip">${labelRisk(item.severity)}</span><span class="source-tag">${escapeRisk(item.source)}</span><h3>${escapeRisk(item.title)}</h3><p>${escapeRisk(item.scope)}</p></div><div class="action-fact"><strong>事实信号</strong><p>${escapeRisk(item.facts)}</p><a href="${escapeRisk(item.href)}">打开来源工作区</a></div><div class="action-judgement"><strong>待验证判断</strong><p>${escapeRisk(item.hypothesis)}</p><strong>建议动作</strong><p>${escapeRisk(item.next_step)}</p></div><div class="action-status"><span>${escapeRisk(item.status)}</span><small>尚未派发</small></div></article>`).join('') : '<p class="empty-state">当前筛选条件没有候选事项。</p>';
+}
+document.querySelectorAll('[data-filter]').forEach(button => button.addEventListener('click', () => { riskState.filter = button.dataset.filter; document.querySelectorAll('[data-filter]').forEach(item => item.classList.toggle('active', item === button)); renderRisks(); }));
+fetch('/api/risk-actions').then(async response => { const payload=await response.json(); if (!response.ok) throw new Error(payload.error || '风险与行动数据加载失败'); riskState.items=payload.items || []; document.querySelector('#risk-notice').textContent=payload.notice || ''; renderRisks(); }).catch(error => { document.querySelector('#risk-notice').textContent=error.message; });
