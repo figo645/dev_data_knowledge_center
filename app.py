@@ -1,10 +1,13 @@
 import csv
+import html
+import hashlib
 import io
 import json
 import os
 import subprocess
 import threading
 import uuid
+import re
 from queue import Queue
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
@@ -24,6 +27,9 @@ CMMI_TARGET_SETTING = 'cmmi_target_maturity_level'
 CMMI_JOB_QUEUE = Queue()
 CMMI_QUEUE_LOCK = threading.Lock()
 CMMI_WORKER_STARTED = False
+KNOWLEDGE_REFRESH_QUEUE = Queue()
+KNOWLEDGE_REFRESH_LOCK = threading.Lock()
+KNOWLEDGE_REFRESH_WORKER_STARTED = False
 
 def sql_lit(value):
     return "'" + str(value).replace("'", "''") + "'"
@@ -231,7 +237,11 @@ def persist_evidence(evidence_type, rows, filename, columns):
 
 def save_knowledge_documents(documents, replace_sources=()):
     if not documents: return 0
-    deletions = ''.join(f"DELETE FROM knowledge_documents WHERE source_type={sql_lit(source)};" for source in replace_sources)
+    deletions = []
+    for source in replace_sources:
+        source_ids = [document['knowledge_id'] for document in documents if document['source_type'] == source]
+        keep = ','.join(sql_lit(item) for item in source_ids) or "''"
+        deletions.append(f"DELETE FROM knowledge_documents WHERE source_type={sql_lit(source)} AND knowledge_id NOT IN ({keep});")
     values = []
     for document in documents:
         values.append('(' + ','.join([
@@ -243,8 +253,11 @@ def save_knowledge_documents(documents, replace_sources=()):
     for document in documents:
         label = str((document.get('metadata') or {}).get('category') or document['source_type'])
         edge_values.append(f"({sql_lit(document['knowledge_id'])},{sql_lit(label)},'来自',1)")
-    query(f"""BEGIN; {deletions}
-      INSERT INTO knowledge_documents (knowledge_id,source_type,title,content,source_ref,metadata,vector_json) VALUES {','.join(values)};
+    query(f"""BEGIN; {''.join(deletions)}
+      INSERT INTO knowledge_documents (knowledge_id,source_type,title,content,source_ref,metadata,vector_json) VALUES {','.join(values)}
+      ON CONFLICT (knowledge_id) DO UPDATE SET source_type=EXCLUDED.source_type, title=EXCLUDED.title,
+        content=EXCLUDED.content, source_ref=EXCLUDED.source_ref, metadata=EXCLUDED.metadata,
+        vector_json=EXCLUDED.vector_json, updated_at=now();
       INSERT INTO knowledge_graph_edges (from_knowledge_id,to_label,relation_type,weight) VALUES {','.join(edge_values)}
         ON CONFLICT (from_knowledge_id,to_label,relation_type) DO UPDATE SET weight=EXCLUDED.weight;
       COMMIT;""")
@@ -252,16 +265,16 @@ def save_knowledge_documents(documents, replace_sources=()):
 
 def sync_system_knowledge():
     documents = seed_documents()
-    for row in query("""SELECT artifact_name,artifact_type,project,version,review_status,completeness_score,traceability_score,evidence_link
+    for row in query("""SELECT id,artifact_name,artifact_type,project,version,review_status,completeness_score,traceability_score,evidence_link
                          FROM cmmi_deliverable_evidence ORDER BY artifact_name LIMIT 200"""):
         documents.append(make_document('knowledge_asset', row.get('artifact_name'),
             f"产出物类型：{row.get('artifact_type')}；项目：{row.get('project')}；版本：{row.get('version')}；评审：{row.get('review_status')}；完整性：{row.get('completeness_score')}；可追溯性：{row.get('traceability_score')}",
-            {'category':'组织产出物'}, row.get('evidence_link')))
-    for row in query("""SELECT occurred_at::date AS occurred_at,delivery_team,project,meeting_type,title,quality_score,cmmi_score,action_item_count
+            {'category':'组织产出物'}, f"artifact:{row.get('id')}", stable=True))
+    for row in query("""SELECT meeting_id,occurred_at::date AS occurred_at,delivery_team,project,meeting_type,title,quality_score,cmmi_score,action_item_count
                          FROM meeting_records ORDER BY occurred_at DESC LIMIT 500"""):
         documents.append(make_document('communication', row.get('title'),
             f"日期：{row.get('occurred_at')}；团队：{row.get('delivery_team')}；项目：{row.get('project')}；沟通类型：{row.get('meeting_type')}；质量：{row.get('quality_score')}；CMMI：{row.get('cmmi_score')}；行动项：{row.get('action_item_count')}",
-            {'category':'沟通管理', 'team':row.get('delivery_team'), 'project':row.get('project')}, 'meeting_record'))
+            {'category':'沟通管理', 'team':row.get('delivery_team'), 'project':row.get('project')}, f"meeting:{row.get('meeting_id')}", stable=True))
     for row in query("""SELECT period_label,
           max(metric_value) FILTER (WHERE metric_key='throughput_per_100_story_points') AS throughput,
           max(metric_value) FILTER (WHERE metric_key='defect_rate_per_100_story_points') AS defects,
@@ -269,8 +282,124 @@ def sync_system_knowledge():
         FROM metric_eav WHERE time_grain='month' AND dimension_type='all' GROUP BY period_label ORDER BY period_label"""):
         documents.append(make_document('delivery_efficiency', f"{row.get('period_label')} 研发效能",
             f"月份：{row.get('period_label')}；百人天吞吐量：{row.get('throughput')}；百人天缺陷率：{row.get('defects')}；完成故事点：{row.get('points')}",
-            {'category':'研发效能数据', 'period':row.get('period_label')}, 'metric_eav'))
+            {'category':'研发效能数据', 'period':row.get('period_label')}, f"metric:{row.get('period_label')}", stable=True))
     return save_knowledge_documents(documents, ('cmmi3_professional','knowledge_asset','communication','delivery_efficiency'))
+
+def sync_ops_ticket_knowledge_data():
+    docs=[]
+    for row in query("""SELECT endpoint,coalesce(nullif(category_1,''),'未分类') category_1,coalesce(nullif(category_2,''),'未分类') category_2,count(*) ticket_count,count(*) FILTER (WHERE overdue) overdue_count,max(coalesce(nullif(summary,''),'未填写概述')) examples FROM ops_tickets GROUP BY 1,2,3 ORDER BY ticket_count DESC LIMIT 500"""):
+        side=row['endpoint']; title=f"{side}运维 · {row['category_1']} / {row['category_2']}"
+        content=f"工单量：{row['ticket_count']}；超时量：{row['overdue_count']}；代表性工单：{str(row.get('examples') or '')[:1800]}"
+        docs.append(make_document('ops_ticket_b' if side=='B端' else 'ops_ticket_c',title,content,{'category':'运维工单知识','endpoint':side,'ticket_count':row['ticket_count']},'ops_tickets'))
+    return save_knowledge_documents(docs,('ops_ticket_b','ops_ticket_c'))
+
+def sync_devops_ticket_knowledge_data():
+    docs=[]
+    for row in query("""SELECT issue_type,coalesce(nullif(environment,''),'未填写环境') environment,coalesce(nullif(project,''),'未填写项目') project,count(*) ticket_count,count(*) FILTER (WHERE resolved_at IS NULL AND status NOT IN ('Done','任务完成 v1.0','无效工单')) active_count,max(coalesce(nullif(summary,''),'未填写概述')) examples FROM devops_tickets GROUP BY 1,2,3 ORDER BY ticket_count DESC LIMIT 500"""):
+        title=f"DevOps · {row['issue_type']} · {row['environment']}"
+        content=f"项目：{row['project']}；工单量：{row['ticket_count']}；未完成量：{row['active_count']}；代表性工单：{str(row.get('examples') or '')[:1800]}"
+        docs.append(make_document('devops_ticket',title,content,{'category':'DevOps 工单知识','issue_type':row['issue_type'],'environment':row['environment'],'ticket_count':row['ticket_count']},f"devops:{row['issue_type']}:{row['environment']}:{row['project']}",stable=True))
+    return save_knowledge_documents(docs,('devops_ticket',))
+
+def sync_cab_release_knowledge_data():
+    docs=[]
+    for row in query("""SELECT coalesce(nullif(submit_team,''),'未填写团队') submit_team,coalesce(nullif(release_category,''),'未分类') release_category,count(*) release_count,count(*) FILTER (WHERE online_approval_result='审批拒绝') rejected_count,max(coalesce(nullif(summary,''),'未填写发布说明')) example FROM cab_release_tickets GROUP BY 1,2 ORDER BY release_count DESC LIMIT 500"""):
+        title=f"CAB 发布治理 · {row['submit_team']} · {row['release_category']}"
+        content=f"发布申请量：{row['release_count']}；审批拒绝量：{row['rejected_count']}；代表性发布说明：{str(row.get('example') or '')[:1800]}"
+        docs.append(make_document('cab_release',title,content,{'category':'CAB 变更发布知识','submit_team':row['submit_team'],'release_category':row['release_category'],'release_count':row['release_count']},f"cab:{row['submit_team']}:{row['release_category']}",stable=True))
+    return save_knowledge_documents(docs,('cab_release',))
+
+def update_knowledge_refresh_job(job_id, status, phase, progress, message, **fields):
+    values=[f"status={sql_lit(status)}",f"phase={sql_lit(phase)}",f"progress={int(progress)}",f"message={sql_lit(message)}"]
+    values.extend(f"{key}=now()" if value == 'now()' else f"{key}={sql_lit(value)}" for key,value in fields.items())
+    query(f"UPDATE knowledge_refresh_jobs SET {', '.join(values)} WHERE job_id={sql_lit(job_id)}")
+
+def run_knowledge_refresh_job(job_id):
+    rows=query(f"SELECT job_type,status FROM knowledge_refresh_jobs WHERE job_id={sql_lit(job_id)}")
+    if not rows or rows[0]['status'] != 'queued': return
+    job_type=rows[0]['job_type']
+    actions={'system':sync_system_knowledge,'ops':sync_ops_ticket_knowledge_data,'devops':sync_devops_ticket_knowledge_data,'cab':sync_cab_release_knowledge_data}
+    labels={'system':'系统知识','ops':'运维工单知识','devops':'DevOps 工单知识','cab':'CAB 发布治理知识'}
+    try:
+        update_knowledge_refresh_job(job_id,'running','collecting',10,'正在收集来源记录并识别增量。',started_at='now()')
+        update_knowledge_refresh_job(job_id,'running','structuring',45,'正在提炼知识段、来源与治理标签。')
+        count=actions[job_type]()
+        update_knowledge_refresh_job(job_id,'running','indexing',82,'正在写入向量索引与知识关系。',document_count=count)
+        update_knowledge_refresh_job(job_id,'completed','completed',100,f"{labels[job_type]}已刷新完成，共写入 {count} 个知识段。",document_count=count,completed_at='now()')
+    except Exception as error:
+        update_knowledge_refresh_job(job_id,'failed','failed',100,'知识刷新未完成。',error_message=str(error)[:500],completed_at='now()')
+
+def knowledge_refresh_worker():
+    while True:
+        run_knowledge_refresh_job(KNOWLEDGE_REFRESH_QUEUE.get())
+        KNOWLEDGE_REFRESH_QUEUE.task_done()
+
+def enqueue_knowledge_refresh(job_type):
+    global KNOWLEDGE_REFRESH_WORKER_STARTED
+    job_id='knowledge_'+uuid.uuid4().hex
+    query(f"INSERT INTO knowledge_refresh_jobs (job_id,job_type) VALUES ({sql_lit(job_id)},{sql_lit(job_type)})")
+    with KNOWLEDGE_REFRESH_LOCK:
+        if not KNOWLEDGE_REFRESH_WORKER_STARTED:
+            threading.Thread(target=knowledge_refresh_worker,name='knowledge-refresh-worker',daemon=True).start()
+            KNOWLEDGE_REFRESH_WORKER_STARTED=True
+    KNOWLEDGE_REFRESH_QUEUE.put(job_id)
+    return job_id
+
+SEMANTIC_RELATIONS = {'支撑', '风险信号', '治理约束', '验证证据', '同主题'}
+
+def knowledge_relation_candidates(limit=18):
+    rows = query("SELECT knowledge_id,source_type,title,content,vector_json FROM knowledge_documents ORDER BY updated_at DESC LIMIT 420")
+    candidates = []
+    for index, left in enumerate(rows):
+        left_vector = row_vector(left)
+        for right in rows[index + 1:]:
+            if left.get('source_type') == right.get('source_type'): continue
+            similarity = score(left_vector, row_vector(right))
+            if similarity < 2: continue
+            candidates.append((similarity, left, right))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    result, used_pairs = [], set()
+    for similarity, left, right in candidates:
+        pair = tuple(sorted((left['knowledge_id'], right['knowledge_id'])))
+        if pair in used_pairs: continue
+        used_pairs.add(pair)
+        result.append({'a':left['knowledge_id'], 'a_title':left['title'][:90], 'a_source':left['source_type'], 'a_excerpt':left['content'][:280],
+                       'b':right['knowledge_id'], 'b_title':right['title'][:90], 'b_source':right['source_type'], 'b_excerpt':right['content'][:280],
+                       'candidate_score':similarity})
+        if len(result) >= limit: break
+    return result
+
+def rebuild_knowledge_relations():
+    candidates = knowledge_relation_candidates()
+    if not candidates: return {'status':'no_candidates', 'count':0, 'message':'当前知识段之间缺少可供模型复核的跨来源候选关系。'}
+    result = analyze({'assessment_kind':'knowledge_relationship_rebuild', 'candidates':candidates, 'max_tokens':640})
+    if result.get('mode') != 'llm':
+        return {'status':'fallback', 'count':0, 'message':'模型未返回可审计的关系判断，保留现有语义关系。', 'warning':result.get('warning','')}
+    raw = str(result.get('text') or '').strip()
+    match = re.search(r'\[\s*\{.*\}\s*\]', raw, flags=re.S)
+    if not match: return {'status':'invalid', 'count':0, 'message':'模型响应未满足关系 JSON 格式，现有语义关系未改动。'}
+    try: decisions = json.loads(match.group(0))
+    except ValueError: return {'status':'invalid', 'count':0, 'message':'模型响应无法解析为关系 JSON，现有语义关系未改动。'}
+    document_map = {item['a']:{'title':item['a_title']} for item in candidates}
+    document_map.update({item['b']:{'title':item['b_title']} for item in candidates})
+    approved = []
+    for item in decisions if isinstance(decisions, list) else []:
+        if not isinstance(item, dict): continue
+        source, target, relation = str(item.get('a','')), str(item.get('b','')), str(item.get('relation',''))
+        try: confidence = float(item.get('confidence', 0))
+        except (TypeError, ValueError): continue
+        if source not in document_map or target not in document_map or source == target or relation not in SEMANTIC_RELATIONS or not .5 <= confidence <= .95: continue
+        approved.append((source, target, relation, confidence, str(item.get('evidence',''))[:160]))
+    if not approved: return {'status':'no_relations', 'count':0, 'message':'模型未确认足够明确的语义关系，现有语义关系未改动。'}
+    values = ','.join(f"({sql_lit(source)},{sql_lit(document_map[target]['title'])},{sql_lit(target)},{sql_lit(relation)},{confidence},'llm',{confidence},{sql_lit(evidence)})" for source, target, relation, confidence, evidence in approved)
+    query(f"""BEGIN;
+      DELETE FROM knowledge_graph_edges WHERE method='llm';
+      INSERT INTO knowledge_graph_edges (from_knowledge_id,to_label,to_knowledge_id,relation_type,weight,method,confidence,evidence)
+      VALUES {values}
+      ON CONFLICT (from_knowledge_id,to_label,relation_type) DO UPDATE SET to_knowledge_id=EXCLUDED.to_knowledge_id,
+        weight=EXCLUDED.weight, method=EXCLUDED.method, confidence=EXCLUDED.confidence, evidence=EXCLUDED.evidence;
+      COMMIT;""")
+    return {'status':'completed', 'count':len(approved), 'candidate_count':len(candidates), 'message':f'模型已从 {len(candidates)} 个候选对中确认 {len(approved)} 条语义关系。', 'request_id':result.get('request_id','')}
 
 def retrieve_knowledge(query_text, limit=6):
     try:
@@ -329,6 +458,129 @@ def workforce():
 def knowledge_graph():
     return render_template('knowledge_graph.html')
 
+@app.get('/ops-tickets')
+def ops_tickets():
+    return render_template('ops_tickets.html')
+
+@app.get('/devops-tickets')
+def devops_tickets():
+    return render_template('devops_tickets.html')
+
+@app.get('/cab-releases')
+def cab_releases():
+    return render_template('cab_releases.html')
+
+@app.get('/api/cab-releases')
+def cab_release_data():
+    release_type = request.args.get('release_type', '全部')
+    release_type = release_type if release_type in {'A类','B类','C类'} else '全部'
+    dimension_type = 'all' if release_type == '全部' else 'release_type'
+    scope_value = '全部' if release_type == '全部' else release_type
+    ticket_where = '' if release_type == '全部' else f"WHERE release_type={sql_lit(release_type)}"
+    and_ticket_where = '' if release_type == '全部' else f"AND release_type={sql_lit(release_type)}"
+    latest_period = f"(SELECT max(period_start) FROM cab_release_ticket_eav WHERE time_grain='month' AND dimension_type={sql_lit(dimension_type)} AND dimension_value={sql_lit(scope_value)})"
+    summary = query(f"SELECT metric_key,metric_value FROM cab_release_ticket_eav WHERE time_grain='month' AND period_start={latest_period} AND dimension_type={sql_lit(dimension_type)} AND dimension_value={sql_lit(scope_value)}")
+    trend = query(f"""SELECT period_label,period_start,max(metric_value) FILTER (WHERE metric_key='release_count') release_count,max(metric_value) FILTER (WHERE metric_key='approved_count') approved_count,max(metric_value) FILTER (WHERE metric_key='hotfix_count') hotfix_count,max(metric_value) FILTER (WHERE metric_key='rejected_count') rejected_count FROM cab_release_ticket_eav WHERE time_grain='month' AND dimension_type={sql_lit(dimension_type)} AND dimension_value={sql_lit(scope_value)} GROUP BY 1,2 ORDER BY period_start""")
+    categories = query(f"""SELECT coalesce(nullif(release_category,''),'未分类') name,count(*) value,count(*) FILTER (WHERE online_approval_result='审批拒绝') rejected_count FROM cab_release_tickets WHERE date_trunc('month',created_at)::date={latest_period} {and_ticket_where} GROUP BY 1 ORDER BY value DESC,name LIMIT 10""")
+    teams = query(f"""SELECT coalesce(nullif(submit_team,''),'未填写团队') name,count(*) release_count,count(*) FILTER (WHERE online_approval_result='审批通过') approved_count,count(*) FILTER (WHERE online_approval_result='审批拒绝') rejected_count FROM cab_release_tickets WHERE date_trunc('month',created_at)::date={latest_period} {and_ticket_where} GROUP BY 1 ORDER BY release_count DESC,name LIMIT 12""")
+    approvals = query(f"""SELECT coalesce(nullif(online_approval_result,''),'未填写审批') name,count(*) value,count(*) FILTER (WHERE lower(coalesce(release_category,''))='hotfix' OR release_category='紧急发布') hotfix_count FROM cab_release_tickets WHERE date_trunc('month',created_at)::date={latest_period} {and_ticket_where} GROUP BY 1 ORDER BY value DESC,name LIMIT 10""")
+    recent = query(f"SELECT release_id,release_type,release_category,workflow_stage,release_status,submit_team,project_name,summary,created_at FROM cab_release_tickets {ticket_where} ORDER BY created_at DESC LIMIT 120")
+    labels = query(f"SELECT to_char({latest_period},'YYYY-MM') label")
+    return jsonify({'release_type':release_type,'latest_period':labels[0].get('label','') if labels else '', 'summary':{item['metric_key']:item['metric_value'] for item in summary},'trend':trend,'categories':categories,'teams':teams,'approvals':approvals,'recent':recent})
+
+@app.post('/api/knowledge-graph/sync-cab-releases')
+def sync_cab_release_knowledge():
+    count=sync_cab_release_knowledge_data()
+    return jsonify({'count':count,'message':'已按 CAB 提交团队和发布分类归纳发布治理知识。'})
+
+@app.get('/api/devops-tickets')
+def devops_ticket_data():
+    issue_type = request.args.get('issue_type', '全部')
+    allowed_types = {'DevOps运维工单', 'DevOps发布工单', 'DevOps运维任务', 'DevOps研发故事'}
+    issue_type = issue_type if issue_type in allowed_types else '全部'
+    dimension_type = 'all' if issue_type == '全部' else 'issue_type'
+    scope_value = '全部' if issue_type == '全部' else issue_type
+    ticket_where = '' if issue_type == '全部' else f"WHERE issue_type={sql_lit(issue_type)}"
+    and_ticket_where = '' if issue_type == '全部' else f"AND issue_type={sql_lit(issue_type)}"
+    latest_period = f"(SELECT max(period_start) FROM devops_ticket_eav WHERE time_grain='month' AND dimension_type={sql_lit(dimension_type)} AND dimension_value={sql_lit(scope_value)})"
+    summary = query(f"""SELECT metric_key, metric_value FROM devops_ticket_eav
+      WHERE time_grain='month' AND period_start={latest_period}
+        AND dimension_type={sql_lit(dimension_type)} AND dimension_value={sql_lit(scope_value)}""")
+    trend = query(f"""SELECT period_label, period_start,
+      max(metric_value) FILTER (WHERE metric_key='ticket_count') AS ticket_count,
+      max(metric_value) FILTER (WHERE metric_key='completed_count') AS completed_count,
+      max(metric_value) FILTER (WHERE metric_key='active_count') AS active_count,
+      max(metric_value) FILTER (WHERE metric_key='avg_resolution_hours') AS avg_resolution_hours
+      FROM devops_ticket_eav WHERE time_grain='month' AND dimension_type={sql_lit(dimension_type)}
+        AND dimension_value={sql_lit(scope_value)} GROUP BY 1,2 ORDER BY period_start""")
+    environments = query(f"""SELECT coalesce(nullif(environment,''),'未填写环境') AS name, count(*) AS value,
+      count(*) FILTER (WHERE resolved_at IS NULL AND status NOT IN ('Done','任务完成 v1.0','无效工单')) AS active_count
+      FROM devops_tickets WHERE date_trunc('month', created_at)::date={latest_period} {and_ticket_where}
+      GROUP BY 1 ORDER BY value DESC, name LIMIT 10""")
+    assignees = query(f"""SELECT coalesce(nullif(assignee,''),'未分配负责人') AS name, count(*) AS ticket_count,
+      count(*) FILTER (WHERE resolved_at IS NULL AND status NOT IN ('Done','任务完成 v1.0','无效工单')) AS active_count,
+      count(*) FILTER (WHERE priority IN ('Critical: P1','High: P2')) AS critical_count
+      FROM devops_tickets WHERE date_trunc('month', created_at)::date={latest_period} {and_ticket_where}
+      GROUP BY 1 ORDER BY ticket_count DESC, name LIMIT 12""")
+    statuses = query(f"""SELECT coalesce(nullif(status,''),'未填写状态') AS name, count(*) AS value,
+      count(*) FILTER (WHERE priority IN ('Critical: P1','High: P2')) AS critical_count
+      FROM devops_tickets WHERE date_trunc('month', created_at)::date={latest_period} {and_ticket_where}
+      GROUP BY 1 ORDER BY value DESC, name LIMIT 10""")
+    recent = query(f"""SELECT ticket_id,issue_type,environment,priority,status,assignee,project,summary,created_at,resolved_at
+      FROM devops_tickets {ticket_where} ORDER BY created_at DESC LIMIT 120""")
+    label_rows = query(f"SELECT to_char({latest_period}, 'YYYY-MM') AS label")
+    return jsonify({'issue_type':issue_type, 'latest_period':label_rows[0].get('label', '') if label_rows else '',
+                    'summary':{item['metric_key']:item['metric_value'] for item in summary}, 'trend':trend,
+                    'environments':environments, 'assignees':assignees, 'statuses':statuses, 'recent':recent})
+
+@app.post('/api/knowledge-graph/sync-devops-tickets')
+def sync_devops_ticket_knowledge():
+    count=sync_devops_ticket_knowledge_data()
+    return jsonify({'count':count,'message':'已按 DevOps 工单类型、环境和项目归纳知识并写入向量库。'})
+
+@app.get('/api/ops-tickets')
+def ops_ticket_data():
+    endpoint = request.args.get('endpoint', '全部')
+    endpoint = endpoint if endpoint in {'全部', 'B端', 'C端'} else '全部'
+    dimension_type = 'all' if endpoint == '全部' else 'endpoint'
+    scope_value = '全部' if endpoint == '全部' else endpoint
+    ticket_where = '' if endpoint == '全部' else f"WHERE endpoint={sql_lit(endpoint)}"
+    and_ticket_where = '' if endpoint == '全部' else f"AND endpoint={sql_lit(endpoint)}"
+    latest_period = f"(SELECT max(period_start) FROM ops_ticket_eav WHERE time_grain='month' AND dimension_type={sql_lit(dimension_type)} AND dimension_value={sql_lit(scope_value)})"
+    summary = query(f"""SELECT metric_key, metric_value FROM ops_ticket_eav
+      WHERE time_grain='month' AND period_start={latest_period}
+        AND dimension_type={sql_lit(dimension_type)} AND dimension_value={sql_lit(scope_value)}""")
+    trend = query(f"""SELECT period_label, period_start,
+      max(metric_value) FILTER (WHERE metric_key='ticket_count') AS ticket_count,
+      max(metric_value) FILTER (WHERE metric_key='resolved_count') AS resolved_count,
+      max(metric_value) FILTER (WHERE metric_key='overdue_rate') AS overdue_rate
+      FROM ops_ticket_eav WHERE time_grain='month' AND dimension_type={sql_lit(dimension_type)}
+        AND dimension_value={sql_lit(scope_value)} GROUP BY 1,2 ORDER BY period_start""")
+    categories = query(f"""SELECT coalesce(nullif(category_1,''),'未分类') AS name, count(*) AS value,
+      count(*) FILTER (WHERE overdue) AS overdue_count
+      FROM ops_tickets WHERE date_trunc('month', created_at)::date={latest_period} {and_ticket_where}
+      GROUP BY 1 ORDER BY value DESC, name LIMIT 10""")
+    resolution_groups = query(f"""SELECT coalesce(nullif(resolution_group,''),'未分配解决组') AS name,
+      count(*) AS ticket_count, count(*) FILTER (WHERE overdue) AS overdue_count,
+      count(*) FILTER (WHERE status NOT IN ('已解决','已关闭','Closed','Resolved')) AS active_count
+      FROM ops_tickets WHERE date_trunc('month', created_at)::date={latest_period} {and_ticket_where}
+      GROUP BY 1 ORDER BY ticket_count DESC, name LIMIT 12""")
+    statuses = query(f"""SELECT coalesce(nullif(status,''),'未填写状态') AS name, count(*) AS value,
+      count(*) FILTER (WHERE overdue) AS overdue_count FROM ops_tickets
+      WHERE date_trunc('month', created_at)::date={latest_period} {and_ticket_where}
+      GROUP BY 1 ORDER BY value DESC, name LIMIT 10""")
+    recent = query(f"""SELECT ticket_id,endpoint,created_at,priority,status,resolution_group,category_1,summary,overdue
+      FROM ops_tickets {ticket_where} ORDER BY created_at DESC LIMIT 120""")
+    label_rows = query(f"SELECT to_char({latest_period}, 'YYYY-MM') AS label")
+    return jsonify({'endpoint':endpoint, 'latest_period': label_rows[0].get('label', '') if label_rows else '',
+                    'summary':{item['metric_key']:item['metric_value'] for item in summary}, 'trend':trend,
+                    'categories':categories, 'resolution_groups':resolution_groups, 'statuses':statuses, 'recent':recent})
+
+@app.post('/api/knowledge-graph/sync-ops-tickets')
+def sync_ops_ticket_knowledge():
+    count=sync_ops_ticket_knowledge_data()
+    return jsonify({'count':count,'message':'已按 C/B 端分别归纳运维工单知识并写入向量库。'})
+
 @app.post('/api/knowledge-graph/sync')
 def sync_knowledge_graph():
     try:
@@ -337,6 +589,31 @@ def sync_knowledge_graph():
         app.logger.exception('knowledge graph sync failed')
         return jsonify({'error':f'知识图谱同步失败：{str(error)[:160]}'}), 500
 
+@app.post('/api/knowledge-refresh/jobs')
+def create_knowledge_refresh_job():
+    payload=request.get_json(silent=True) or {}
+    job_type=payload.get('job_type','')
+    if job_type not in {'system','ops','devops','cab'}:
+        return jsonify({'error':'不支持的知识刷新任务类型。'}),400
+    job_id=enqueue_knowledge_refresh(job_type)
+    return jsonify({'job_id':job_id,'status':'queued','progress':0,'message':'已加入知识刷新队列。'}),202
+
+@app.get('/api/knowledge-refresh/jobs/latest')
+def latest_knowledge_refresh_job():
+    job_type=request.args.get('job_type','')
+    if job_type not in {'system','ops','devops','cab'}:
+        return jsonify({'job':None})
+    rows=query(f"SELECT job_id,job_type,status,phase,progress,message,document_count,error_message,created_at,started_at,completed_at FROM knowledge_refresh_jobs WHERE job_type={sql_lit(job_type)} ORDER BY created_at DESC LIMIT 1")
+    return jsonify({'job':rows[0] if rows else None})
+
+@app.post('/api/knowledge-graph/rebuild-relations')
+def rebuild_knowledge_graph_relations():
+    try:
+        return jsonify(rebuild_knowledge_relations())
+    except Exception as error:
+        app.logger.exception('knowledge relation rebuild failed')
+        return jsonify({'error':f'AI 关系重组失败：{str(error)[:160]}'}), 500
+
 @app.get('/api/knowledge-graph')
 def knowledge_graph_data():
     source = request.args.get('source', '').strip()
@@ -344,14 +621,17 @@ def knowledge_graph_data():
     try:
         summary = query(f"SELECT source_type,count(*) AS count FROM knowledge_documents {where} GROUP BY source_type ORDER BY source_type")
         documents = query(f"SELECT knowledge_id,source_type,title,content,source_ref,metadata,updated_at FROM knowledge_documents {where} ORDER BY updated_at DESC LIMIT 160")
-        edges = query("""SELECT e.from_knowledge_id,e.to_label,e.relation_type,d.source_type,d.title
+        edges = query("""SELECT e.from_knowledge_id,e.to_label,e.to_knowledge_id,e.relation_type,e.method,e.confidence,e.evidence,d.source_type,d.title
                          FROM knowledge_graph_edges e JOIN knowledge_documents d ON d.knowledge_id=e.from_knowledge_id
                          ORDER BY e.edge_id DESC LIMIT 400""")
     except Exception as error:
         return jsonify({'error':'知识库尚未初始化，请先同步。', 'detail':str(error)[:120]}), 503
     nodes = [{'id':f"source:{row['source_type']}", 'name':row['source_type'], 'category':0, 'symbolSize':42} for row in summary]
     nodes += [{'id':row['knowledge_id'], 'name':row['title'][:28], 'category':1, 'symbolSize':14, 'source_type':row['source_type']} for row in documents]
-    links = [{'source':row['from_knowledge_id'], 'target':f"source:{row['source_type']}", 'name':row['relation_type']} for row in edges]
+    visible_ids = {row['knowledge_id'] for row in documents}
+    links = [{'source':row['from_knowledge_id'], 'target':row['to_knowledge_id'] if row.get('to_knowledge_id') else f"source:{row['source_type']}",
+              'name':row['relation_type'], 'method':row.get('method') or 'system', 'confidence':row.get('confidence'), 'evidence':row.get('evidence')}
+             for row in edges if row['from_knowledge_id'] in visible_ids and (not row.get('to_knowledge_id') or row['to_knowledge_id'] in visible_ids)]
     return jsonify({'summary':summary, 'documents':documents, 'graph':{'nodes':nodes, 'links':links}})
 
 def knowledge_content_from_file(file):
@@ -373,6 +653,18 @@ def knowledge_content_from_file(file):
     if extension in {'txt','md'}: return name, content.decode('utf-8', errors='replace')
     raise ValueError('支持 PDF、Word、Excel、CSV、TXT 或 Markdown 文件。')
 
+def structure_knowledge(title, content, source_mode):
+    """Keep the original evidence while adding one AI-generated retrieval layer."""
+    clean = str(content or '').strip()
+    if not clean: raise ValueError('未提取到可分析文本。')
+    result = analyze({'assessment_kind':'knowledge_ingestion', 'title':title, 'source_mode':source_mode, 'content':clean})
+    structured = str(result.get('text') or '').strip()
+    return clean + ('\n\n[AI 结构化解析]\n' + structured if structured else ''), result.get('mode','fallback')
+
+def web_page_text(content):
+    content = re.sub(r'<script[^>]*>.*?</script>|<style[^>]*>.*?</style>', ' ', content, flags=re.I | re.S)
+    return re.sub(r'\s+', ' ', html.unescape(re.sub(r'<[^>]+>', ' ', content))).strip()
+
 @app.post('/api/knowledge-graph/ingest')
 def ingest_knowledge():
     payload = request.form if request.form else (request.get_json(silent=True) or {})
@@ -388,7 +680,7 @@ def ingest_knowledge():
             parsed = urlparse(source_ref)
             if parsed.scheme not in {'http','https'} or not parsed.netloc: raise ValueError('请输入有效的 HTTP 或 HTTPS URL。')
             with urlopen(Request(source_ref, headers={'User-Agent':'CMMI-Knowledge-Graph/1.0'}), timeout=12) as response:
-                content = response.read(1_500_000).decode('utf-8', errors='replace')
+                content = web_page_text(response.read(1_500_000).decode('utf-8', errors='replace'))
             title, source_type = str(payload.get('title') or parsed.netloc), 'user_url'
         else:
             content = str(payload.get('content') or '').strip()
@@ -396,14 +688,26 @@ def ingest_knowledge():
             title = str(payload.get('title') or '用户知识笔记').strip()
             source_type = 'user_voice' if mode == 'voice' else 'user_text'
             source_ref = 'browser_speech' if mode == 'voice' else 'manual_authoring'
-        document = make_document(source_type, title, content, {'category':'用户补充知识', 'mode':mode}, source_ref)
+        content, ai_mode = structure_knowledge(title, content, {'file':'文件', 'url':'网页', 'voice':'语音转写', 'text':'富文本写作'}.get(mode, mode))
+        document = make_document(source_type, title, content, {'category':'用户补充知识', 'mode':mode, 'ai_structure_mode':ai_mode}, source_ref)
         save_knowledge_documents([document])
-        return jsonify({'knowledge_id':document['knowledge_id'], 'message':'知识已向量化并加入图谱。'})
+        return jsonify({'knowledge_id':document['knowledge_id'], 'message':'已完成 AI 结构解析、向量化并加入图谱。', 'ai_mode':ai_mode})
     except ValueError as error:
         return jsonify({'error':str(error)}), 400
     except Exception as error:
         app.logger.exception('knowledge ingest failed')
         return jsonify({'error':f'知识导入失败：{str(error)[:160]}'}), 500
+
+@app.post('/api/knowledge-graph/refine')
+def refine_knowledge_voice():
+    payload = request.get_json(silent=True) or {}
+    content = str(payload.get('content') or '').strip()
+    if not content: return jsonify({'error':'请先完成语音转写。'}), 400
+    try:
+        refined, mode = structure_knowledge(str(payload.get('title') or '语音知识草稿'), content, '语音转写')
+        return jsonify({'content':refined, 'ai_mode':mode, 'message':'已生成可编辑的 AI 优化稿。'})
+    except ValueError as error:
+        return jsonify({'error':str(error)}), 400
 
 @app.get('/cmmi-assessment')
 def cmmi_assessment():
@@ -1110,15 +1414,79 @@ def meeting_cmmi_context(grain, dimension, period):
             'data_notice':('组织级评估将会议综合态势与组织级产出物证据并列纳入初筛。' if is_organization else
                            '团队级评估仅基于会议治理过程数据；产出物证据不用于团队成熟度评分。') + ' 会议数据为模拟评审台账数据，仅用于流程治理假设评估。'}
 
+def team_cmmi_detail(grain, period, team):
+    """Return a deterministic, team-scoped evidence view without triggering an LLM call."""
+    grain = grain if grain in {'year', 'quarter', 'month'} else 'month'
+    date_part = {'month':'month', 'quarter':'quarter', 'year':'year'}[grain]
+    summary_rows = query(f"""SELECT
+      max(metric_value) FILTER (WHERE metric_key='meeting_count') AS meeting_count,
+      max(metric_value) FILTER (WHERE metric_key='meeting_hours') AS meeting_hours,
+      max(metric_value) FILTER (WHERE metric_key='avg_quality_score') AS average_quality_score,
+      max(metric_value) FILTER (WHERE metric_key='avg_risk_score') AS average_risk_score,
+      max(metric_value) FILTER (WHERE metric_key='action_item_count') AS action_item_count,
+      max(metric_value) FILTER (WHERE metric_key='compliance_rate') AS compliance_rate
+      FROM meeting_metric_eav WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)}
+        AND dimension_type='team' AND dimension_value={sql_lit(team)}""")
+    summary = summary_rows[0] if summary_rows else {}
+    meeting_types = query(f"""SELECT meeting_type, count(*) AS meeting_count,
+      round(sum(duration_minutes)::numeric/60,2) AS meeting_hours
+      FROM meeting_records WHERE delivery_team={sql_lit(team)}
+        AND date_trunc({sql_lit(date_part)}, occurred_at)::date={sql_lit(period)}
+      GROUP BY meeting_type ORDER BY meeting_count DESC, meeting_type""")
+    communication_rows = query(f"""SELECT count(*) AS evidence_count,
+      count(*) FILTER (WHERE action_status IN ('已完成','完成','Closed','Done')) AS closed_actions
+      FROM cmmi_communication_evidence
+      WHERE delivery_team={sql_lit(team)}
+        AND date_trunc({sql_lit(date_part)}, evidence_date)::date={sql_lit(period)}""")
+    communication = communication_rows[0] if communication_rows else {}
+    efficiency_rows = query(f"""SELECT
+      max(metric_value) FILTER (WHERE metric_key='throughput_per_100_story_points') AS throughput,
+      max(metric_value) FILTER (WHERE metric_key='defect_rate_per_100_story_points') AS defect_rate
+      FROM metric_eav WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)}
+        AND dimension_type='team' AND dimension_value={sql_lit(team)}""")
+    efficiency = efficiency_rows[0] if efficiency_rows else {}
+    evidence = {
+        'communication_evidence_available': int(communication.get('evidence_count') or 0) > 0,
+        'deliverable_evidence_available': False,
+        'communication': communication,
+        'deliverables': {'included': False, 'reason': '产出物仅作为组织级证据。'},
+    }
+    domains = [
+        {'code':'PLAN', 'name':'策划', 'scope':'工作策划、承诺和跟踪'},
+        {'code':'RDM', 'name':'需求开发与管理', 'scope':'需求沟通、变更与追溯'},
+        {'code':'MRO', 'name':'风险与机会管理', 'scope':'风险识别、行动项和升级'},
+        {'code':'MPM', 'name':'绩效与度量管理', 'scope':'效能指标、趋势和偏差'},
+        {'code':'PQA', 'name':'过程与产品质量保证', 'scope':'会议过程质量与合规证据'},
+        {'code':'TS', 'name':'技术解决方案', 'scope':'技术评审和架构决策'},
+        {'code':'VV', 'name':'验证与确认', 'scope':'行动项关闭与结果验证'},
+    ]
+    process_domains = cmmi_target_gap_map(domains, cmmi_target_level(), summary, evidence, [efficiency], meeting_types)
+    recommendations = []
+    for domain in process_domains:
+        if domain['gaps']:
+            recommendations.append(f"{domain['code']}：补充“{domain['gaps'][0]}”的会议纪要、责任人与可追溯链接，并在下一个周期复核。")
+    if not recommendations:
+        recommendations.append('保持当前证据链：每项行动项应明确责任人、完成状态与验证记录，并在下一个周期抽样复核。')
+    return {
+        'team': team, 'period': period, 'time_grain': grain, 'summary': summary,
+        'meeting_types': meeting_types, 'communication': communication, 'efficiency': efficiency,
+        'process_domains': process_domains, 'recommendations': recommendations[:3],
+        'notice': '团队级过程观察仅使用该团队的会议治理、沟通闭环与交付效能数据。产出物仅参与组织级证据归纳；本观察不构成 CMMI 过程域评级或认证结论。',
+    }
+
 def update_cmmi_job(job_id, status, phase, message, **fields):
     additions = [f"status={sql_lit(status)}", f"phase={sql_lit(phase)}", f"message={sql_lit(message)}"]
     additions.extend(f"{key}=now()" if value == 'now()' else f"{key}={sql_lit(value)}" for key, value in fields.items())
     query(f"UPDATE meeting_cmmi_assessment_jobs SET {', '.join(additions)} WHERE job_id={sql_lit(job_id)}")
 
 def run_cmmi_job(job_id):
-    rows = query(f"SELECT time_grain, period_start, dimension_type FROM meeting_cmmi_assessment_jobs WHERE job_id={sql_lit(job_id)}")
+    rows = query(f"""SELECT j.time_grain, j.period_start, j.dimension_type, j.status,
+      coalesce(b.status, '') AS batch_status
+      FROM meeting_cmmi_assessment_jobs j LEFT JOIN meeting_cmmi_assessment_batches b ON b.batch_id=j.batch_id
+      WHERE j.job_id={sql_lit(job_id)}""")
     if not rows: return
     job = rows[0]
+    if job['status'] == 'cancelled' or job.get('batch_status') == 'cancelled': return
     try:
         update_cmmi_job(job_id, 'running', 'collecting_metrics', '正在收集会议治理指标与比较范围。', started_at='now()')
         context = meeting_cmmi_context(job['time_grain'], job['dimension_type'], job['period_start'])
@@ -1127,6 +1495,12 @@ def run_cmmi_job(job_id):
         result = analyze(context)
         result_status = 'completed' if result.get('mode') == 'llm' else 'fallback'
         model = model_settings()['model'] if result_status == 'completed' else 'rule_based_fallback'
+        cancelled = query(f"""SELECT j.status, coalesce(b.status, '') AS batch_status
+          FROM meeting_cmmi_assessment_jobs j LEFT JOIN meeting_cmmi_assessment_batches b ON b.batch_id=j.batch_id
+          WHERE j.job_id={sql_lit(job_id)}""")
+        if cancelled and (cancelled[0]['status'] == 'cancelled' or cancelled[0].get('batch_status') == 'cancelled'):
+            update_cmmi_job(job_id, 'cancelled', 'cancelled', '队列已停止，未保存本周期初筛快照。', completed_at='now()')
+            return
         update_cmmi_job(job_id, 'running', 'saving_snapshot', '正在保存评估快照与审计记录。', request_id=result.get('request_id') or '')
         query(f"""INSERT INTO meeting_cmmi_assessment_snapshots
           (time_grain, period_start, dimension_type, model_name, assessment, status, request_id, source_metrics)
@@ -1201,6 +1575,15 @@ def meeting_cmmi_assessment_context():
         return jsonify({'error':'请先选择有效的评价范围。'}), 400
     return jsonify({'context':meeting_cmmi_context(grain, dimension, period)})
 
+@app.get('/api/meetings/cmmi-assessment/team-detail')
+def meeting_cmmi_team_detail():
+    grain = request.args.get('grain', 'month')
+    period = request.args.get('period', '')
+    team = request.args.get('team', '').strip()
+    if grain not in {'year', 'quarter', 'month'} or not period or not team:
+        return jsonify({'error':'请提供有效的时间粒度、周期和团队。'}), 400
+    return jsonify({'detail': team_cmmi_detail(grain, period, team)})
+
 @app.post('/api/meetings/cmmi-assessment/refresh')
 def refresh_meeting_cmmi_assessment():
     payload = request.get_json(silent=True) or {}
@@ -1238,13 +1621,41 @@ def cmmi_assessment_batch(batch_id):
       WHERE b.batch_id={sql_lit(batch_id)} GROUP BY b.batch_id""")
     if not rows: return jsonify({'error':'批量初筛任务不存在。'}), 404
     batch = rows[0]; completed = int(batch.get('completed_count') or 0); failed = int(batch.get('failed_count') or 0); total = int(batch.get('total_count') or 0); jobs = int(batch.get('job_count') or 0)
-    if jobs != total:
+    if batch['status'] == 'cancelled':
+        batch['message'] = batch.get('message') or '队列已停止；已完成的周期快照会保留。'
+    elif jobs != total:
         batch['status'] = 'failed'
         batch['message'] = f'批次任务不完整：预期 {total} 个周期，实际创建 {jobs} 个任务。请重新刷新 PA 初筛。'
     else:
         batch['status'] = 'completed' if completed + failed >= total else ('running' if int(batch.get('running_count') or 0) else 'queued')
         batch['message'] = f"已完成 {completed} / {total} 个周期" + (f"，失败 {failed} 个。" if failed else '。')
     return jsonify({'batch':batch})
+
+@app.get('/api/meetings/cmmi-assessment/batches/latest')
+def latest_cmmi_assessment_batch():
+    grain = request.args.get('grain', 'month')
+    dimension = request.args.get('dimension', 'organization')
+    if grain not in {'year', 'quarter', 'month'} or dimension not in {'team', 'project', 'organization'}:
+        return jsonify({'batch':None})
+    rows = query(f"""SELECT batch_id FROM meeting_cmmi_assessment_batches
+      WHERE time_grain={sql_lit(grain)} AND dimension_type={sql_lit(dimension)}
+      ORDER BY created_at DESC LIMIT 1""")
+    if not rows: return jsonify({'batch':None})
+    return cmmi_assessment_batch(rows[0]['batch_id'])
+
+@app.post('/api/meetings/cmmi-assessment/batches/<batch_id>/cancel')
+def cancel_cmmi_assessment_batch(batch_id):
+    rows = query(f"SELECT status FROM meeting_cmmi_assessment_batches WHERE batch_id={sql_lit(batch_id)}")
+    if not rows: return jsonify({'error':'批量初筛任务不存在。'}), 404
+    if rows[0]['status'] in {'completed', 'failed', 'cancelled'}:
+        return jsonify({'error':'该批次已经结束，无法停止。'}), 409
+    query(f"""BEGIN;
+      UPDATE meeting_cmmi_assessment_batches SET status='cancelled', message='队列已由用户停止；已完成的周期快照会保留。', completed_at=now()
+      WHERE batch_id={sql_lit(batch_id)};
+      UPDATE meeting_cmmi_assessment_jobs SET status='cancelled', phase='cancelled', message='队列已停止。', completed_at=now()
+      WHERE batch_id={sql_lit(batch_id)} AND status='queued';
+      COMMIT;""")
+    return jsonify({'batch_id':batch_id, 'status':'cancelled', 'message':'队列已停止；正在推理的任务将不会保存新的快照。'})
 
 @app.post('/api/ai/insight')
 def ai_insight():

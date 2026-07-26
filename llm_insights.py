@@ -77,6 +77,21 @@ def model_health():
     return result
 
 def _prompt(context):
+    if context.get('assessment_kind') == 'knowledge_relationship_rebuild':
+        return ("你是企业知识图谱专家。只根据给出的候选知识对判断是否存在明确、可审计的语义关系。"
+                "允许关系仅为：支撑、风险信号、治理约束、验证证据、同主题。没有明确依据的候选不得输出。"
+                "严格输出 JSON 数组，不要 Markdown 或解释。每个对象必须为 {a,b,relation,confidence,evidence}；"
+                "a 与 b 必须完全使用候选中的 ID，confidence 是 0.50 至 0.95 的数字，evidence 不超过35字。最多输出 18 条。"
+                "不要依据常识补充事实，不要连接仅因同属一个来源类别而相似的知识。"
+                + "\n候选知识对：" + json.dumps(context.get('candidates', []), ensure_ascii=False))
+    if context.get('assessment_kind') == 'knowledge_ingestion':
+        return ("你是企业知识工程师。将下列原始材料提炼为可进入 CMMI 与研发效能知识库的结构化知识。"
+                "不得补充原文没有的事实。使用中文、总字数不超过450字，严格按以下字段输出："
+                "摘要：；主题：；关键实体：；可检索知识：；证据边界：。"
+                "其中可检索知识保留原始结论、条件、约束和可验证动作。"
+                + "\n材料类型：" + str(context.get('source_mode','用户输入'))
+                + "\n标题：" + str(context.get('title','未命名知识'))
+                + "\n原始内容：" + str(context.get('content',''))[:12000])
     if context.get('assessment_kind') == 'meeting_cmmi':
         level = context.get('evaluation_level', 'team')
         if level == 'organization':
@@ -105,7 +120,8 @@ def analyze(context):
     started=time.time()
     if key:
         try:
-            body=json.dumps({'model':model,'messages':[{'role':'system','content':'你是严谨、可审计的交付效能分析助手。'},{'role':'user','content':prompt}],'temperature':0.1,'stream':False,'max_tokens':320}).encode()
+            max_tokens = max(80, min(int(context.get('max_tokens', 320)), 800))
+            body=json.dumps({'model':model,'messages':[{'role':'system','content':'你是严谨、可审计的交付效能分析助手。'},{'role':'user','content':prompt}],'temperature':0.1,'stream':False,'max_tokens':max_tokens}).encode()
             req=Request(base+'/chat/completions',data=body,headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'},method='POST')
             timeout_seconds = config['timeout_seconds']
             # Zero means wait for the model to finish; do not mistake long inference for failure.

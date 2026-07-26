@@ -1,4 +1,4 @@
-const state = { grain: 'month', dimension: 'team', period: '', payload: null };
+const state = { grain: 'month', dimension: 'organization', period: '', payload: null, batchId: '' };
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
 let jobPollTimer;
 
@@ -8,16 +8,18 @@ function jobStorageKey() {
 
 function renderJob(job) {
   const panel = document.querySelector('#cmmi-job-progress');
-  const labels = { queued: '排队中', collecting_metrics: '收集指标', model_reasoning: '模型评估', saving_snapshot: '保存快照', completed: '已完成', failed: '失败' };
+  const labels = { queued: '排队中', collecting_metrics: '收集指标', model_reasoning: '模型评估', saving_snapshot: '保存快照', completed: '已完成', failed: '失败', cancelled: '已停止' };
   panel.hidden = false;
   document.querySelector('#cmmi-job-phase').textContent = labels[job.phase] || job.phase;
   document.querySelector('#cmmi-job-message').textContent = job.error_message || job.message;
+  document.querySelector('#cancel-cmmi').hidden = !['queued', 'collecting_metrics', 'model_reasoning', 'saving_snapshot'].includes(job.phase);
 }
 
 function stopJobPolling() {
   window.clearTimeout(jobPollTimer);
   document.querySelector('#refresh-cmmi').disabled = false;
-  document.querySelector('#refresh-cmmi').textContent = '刷新 PA 初筛';
+  document.querySelector('#refresh-cmmi').textContent = '进入 PA 初筛队列';
+  document.querySelector('#cancel-cmmi').hidden = true;
 }
 
 async function pollBatch(batchId) {
@@ -26,13 +28,18 @@ async function pollBatch(batchId) {
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.error || '批量初筛状态读取失败');
     const batch = payload.batch;
-    renderJob({ phase: batch.status === 'completed' ? 'completed' : batch.status === 'failed' ? 'failed' : batch.status === 'running' ? 'model_reasoning' : 'queued', message: batch.message });
+    renderJob({ phase: batch.status === 'completed' ? 'completed' : batch.status === 'failed' ? 'failed' : batch.status === 'cancelled' ? 'cancelled' : batch.status === 'running' ? 'model_reasoning' : 'queued', message: batch.message });
     if (batch.status === 'completed') {
       sessionStorage.removeItem(jobStorageKey()); stopJobPolling(); await loadSnapshot(); return;
     }
     if (batch.status === 'failed') {
       sessionStorage.removeItem(jobStorageKey()); stopJobPolling();
       document.querySelector('#cmmi-status').textContent = batch.message || '评估批次未完成，请重新提交。';
+      return;
+    }
+    if (batch.status === 'cancelled') {
+      sessionStorage.removeItem(jobStorageKey()); state.batchId = ''; stopJobPolling();
+      document.querySelector('#cmmi-status').textContent = batch.message || '队列已停止；已完成的周期快照会保留。';
       return;
     }
     jobPollTimer = window.setTimeout(() => pollBatch(batchId), 1200);
@@ -181,13 +188,15 @@ function renderTeamMatrix(entities, isOrganization) {
   if (!entities.length) return null;
   const section = document.createElement('section'); section.className = 'team-matrix';
   const title = document.createElement('h4'); title.textContent = isOrganization ? '组织下团队会议热度矩阵' : '团队 / 项目集会议热度矩阵';
-  const note = document.createElement('p'); note.textContent = '显示当前范围的过程证据状态与沟通闭环观察，不显示或推断 CMMI 等级、成熟度级别或过程域分数。';
+  const note = document.createElement('p'); note.textContent = isOrganization ? '点击任一团队，查看该团队的会议治理证据、待验证缺口与改进建议。团队观察不纳入组织级产出物证据，也不推断 CMMI 等级。' : '显示当前范围的过程证据状态与沟通闭环观察，不显示或推断 CMMI 等级、成熟度级别或过程域分数。';
   const table = document.createElement('div'); table.className = 'matrix-table';
   const head = document.createElement('div'); head.className = 'matrix-head'; ['团队 / 项目集', '沟通记录', '过程证据', '观察'].forEach((label) => { const cell = document.createElement('span'); cell.textContent = label; head.append(cell); }); table.append(head);
   entities.slice(0, 12).forEach((entity) => {
     const evidenceCount = numeric(entity.meeting_count); const quality = numeric(entity.quality);
     const status = evidenceCount === null || evidenceCount === 0 ? 'red' : evidenceCount < 3 || (quality !== null && quality < 3) ? 'yellow' : 'blue';
-    const row = document.createElement('div'); row.className = `matrix-row is-${status}`;
+    const row = document.createElement('button'); row.type = 'button'; row.className = `matrix-row is-${status}`;
+    row.setAttribute('aria-label', `查看${entity.name || '未命名范围'}的团队级过程观察`);
+    row.addEventListener('click', () => showTeamAssessment(entity.name));
     const name = document.createElement('strong'); name.textContent = entity.name || '未命名范围';
     const countCell = document.createElement('span'); countCell.textContent = evidenceCount === null ? '--' : `${evidenceCount} 条`;
     const evidenceCell = document.createElement('span'); evidenceCell.textContent = status === 'red' ? '待补证' : status === 'yellow' ? '待验证' : '证据充分';
@@ -235,8 +244,52 @@ function renderMetricSummary() {
     number.format(summary.action_item_count || 0),
   ];
   document.querySelectorAll('#metric-summary strong').forEach((node, index) => { node.textContent = values[index]; });
-  const labels = { team: '交付团队', organization: '组织级（团队会议汇总）', project: '项目集' };
-  document.querySelector('#scope').textContent = `${state.payload.periods.length} 个${state.grain === 'month' ? '月度' : state.grain === 'quarter' ? '季度' : '年度'}周期 · ${labels[state.dimension]}评估范围`;
+  document.querySelector('#scope').textContent = `${state.payload.periods.length} 个${state.grain === 'month' ? '月度' : state.grain === 'quarter' ? '季度' : '年度'}周期 · 组织级 PA 证据归纳；团队级内容在下方会议热度矩阵中展开。`;
+}
+
+function teamDetailValue(value, suffix = '') {
+  const parsed = numeric(value);
+  return parsed === null ? '--' : `${number.format(parsed)}${suffix}`;
+}
+
+function teamDetailCard(title, text, tone = 'blue') {
+  const card = document.createElement('article'); card.className = `team-detail-card is-${tone}`;
+  const heading = document.createElement('h3'); heading.textContent = title;
+  const body = document.createElement('p'); body.textContent = text;
+  card.append(heading, body); return card;
+}
+
+async function showTeamAssessment(team) {
+  if (!team) return;
+  const dialog = document.querySelector('#team-assessment-detail');
+  const content = document.querySelector('#team-assessment-content');
+  document.querySelector('#team-assessment-title').textContent = `${team} · 团队级过程观察`;
+  document.querySelector('#team-assessment-period').textContent = `${state.period} · ${state.grain === 'month' ? '月度' : state.grain === 'quarter' ? '季度' : '年度'}范围`;
+  document.querySelector('#team-assessment-meta').textContent = '正在读取该团队的会议治理证据与过程域差距…';
+  content.replaceChildren(teamDetailCard('过程证据读取中', '正在整合会议记录、沟通闭环与效能观察；产出物不作为团队级证据。', 'yellow'));
+  if (!dialog.open) dialog.showModal();
+  try {
+    const params = new URLSearchParams({ grain: state.grain, period: state.period, team });
+    const response = await fetch(`/api/meetings/cmmi-assessment/team-detail?${params}`);
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error || '团队过程观察读取失败');
+    const detail = payload.detail;
+    document.querySelector('#team-assessment-meta').textContent = `${detail.period} · ${detail.team} · 仅使用团队会议治理与交付效能证据`;
+    const summary = detail.summary || {};
+    const header = document.createElement('section'); header.className = 'team-detail-summary';
+    [['沟通记录', teamDetailValue(summary.meeting_count, ' 条')], ['沟通投入', teamDetailValue(summary.meeting_hours, ' h')], ['行动项', teamDetailValue(summary.action_item_count, ' 项')], ['效能观察', `吞吐 ${teamDetailValue(detail.efficiency?.throughput)} · 缺陷 ${teamDetailValue(detail.efficiency?.defect_rate)}`]].forEach(([label, value]) => { const item = document.createElement('div'); const name = document.createElement('span'); name.textContent = label; const metric = document.createElement('strong'); metric.textContent = value; item.append(name, metric); header.append(item); });
+    const domainSection = document.createElement('section'); domainSection.className = 'team-domain-list';
+    const domainTitle = document.createElement('h3'); domainTitle.textContent = '团队级 PA 证据覆盖'; domainSection.append(domainTitle);
+    (detail.process_domains || []).forEach((domain) => { const row = document.createElement('div'); row.className = 'team-domain-row'; const label = document.createElement('span'); label.textContent = `${domain.code} · ${domain.name}`; const measure = document.createElement('strong'); measure.textContent = `${domain.coverage_percent}%`; const note = document.createElement('p'); note.textContent = domain.gaps?.length ? `待验证：${domain.gaps.join('、')}` : '当前目标映射要求已找到可验证证据。'; row.append(label, measure, note); domainSection.append(row); });
+    const recommendationSection = document.createElement('section'); recommendationSection.className = 'team-recommendations';
+    const recommendationTitle = document.createElement('h3'); recommendationTitle.textContent = '改进建议'; recommendationSection.append(recommendationTitle);
+    (detail.recommendations || []).forEach((recommendation, index) => recommendationSection.append(teamDetailCard(`行动 ${index + 1}`, recommendation, index === 0 ? 'yellow' : 'blue')));
+    const boundary = teamDetailCard('评价边界', detail.notice || '团队级过程观察只使用团队会议治理和交付效能数据，不构成 CMMI 过程域评级或认证结论。', 'yellow');
+    content.replaceChildren(header, domainSection, recommendationSection, boundary);
+  } catch (error) {
+    document.querySelector('#team-assessment-meta').textContent = '团队过程观察暂不可用';
+    content.replaceChildren(teamDetailCard('读取失败', error.message, 'red'));
+  }
 }
 
 async function loadSnapshot() {
@@ -268,12 +321,22 @@ async function load() {
   state.payload = await response.json();
   state.period = state.payload.period;
   renderPeriods(); renderMetricSummary(); await Promise.all([loadSnapshot(), loadInputStatus()]);
-  const activeJob = sessionStorage.getItem(jobStorageKey());
-  if (activeJob) {
-    document.querySelector('#refresh-cmmi').disabled = true;
-    document.querySelector('#refresh-cmmi').textContent = `${state.grain === 'month' ? '月度' : state.grain === 'quarter' ? '季度' : '年度'}初筛进行中…`;
-    pollBatch(activeJob);
-  }
+  await restoreBatch();
+}
+
+async function restoreBatch() {
+  const response = await fetch(`/api/meetings/cmmi-assessment/batches/latest?${new URLSearchParams({ grain: state.grain, dimension: state.dimension })}`);
+  if (!response.ok) return;
+  const batch = (await response.json()).batch;
+  if (!batch) return;
+  const phase = batch.status === 'completed' ? 'completed' : batch.status === 'failed' ? 'failed' : batch.status === 'cancelled' ? 'cancelled' : batch.status === 'running' ? 'model_reasoning' : 'queued';
+  renderJob({ phase, message: batch.message });
+  if (!['queued', 'running'].includes(batch.status)) return;
+  state.batchId = batch.batch_id;
+  sessionStorage.setItem(jobStorageKey(), batch.batch_id);
+  document.querySelector('#refresh-cmmi').disabled = true;
+  document.querySelector('#refresh-cmmi').textContent = `${state.grain === 'month' ? '月度' : state.grain === 'quarter' ? '季度' : '年度'}初筛进行中…`;
+  pollBatch(batch.batch_id);
 }
 
 async function loadInputStatus() {
@@ -295,17 +358,37 @@ async function refresh() {
     const response = await fetch('/api/meetings/cmmi-assessment/refresh', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ grain: state.grain, dimension: state.dimension, period: state.period, refresh_scope: 'grain' }) });
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.error || 'CMMI 评估任务提交失败');
+    state.batchId = payload.batch_id;
     sessionStorage.setItem(jobStorageKey(), payload.batch_id);
     renderJob({ phase: 'queued', message: payload.message });
     button.textContent = `${grainLabel}初筛进行中…`;
     pollBatch(payload.batch_id);
   } catch (error) {
     document.querySelector('#cmmi-status').textContent = error.message;
-    button.disabled = false; button.textContent = '刷新 PA 初筛';
+    button.disabled = false; button.textContent = '进入 PA 初筛队列';
+  }
+}
+
+async function cancelBatch() {
+  const batchId = state.batchId || sessionStorage.getItem(jobStorageKey());
+  if (!batchId) return;
+  const button = document.querySelector('#cancel-cmmi');
+  button.disabled = true; button.textContent = '正在停止…';
+  try {
+    const response = await fetch(`/api/meetings/cmmi-assessment/batches/${batchId}/cancel`, { method: 'POST' });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error || '停止队列失败');
+    renderJob({ phase: 'cancelled', message: payload.message });
+    sessionStorage.removeItem(jobStorageKey()); state.batchId = ''; stopJobPolling();
+    document.querySelector('#cmmi-status').textContent = payload.message;
+  } catch (error) {
+    document.querySelector('#cmmi-status').textContent = error.message;
+  } finally {
+    button.disabled = false; button.textContent = '停止队列';
   }
 }
 
 document.querySelectorAll('#grain-control button').forEach((button) => button.addEventListener('click', () => { document.querySelectorAll('#grain-control button').forEach((item) => item.classList.toggle('active', item === button)); state.grain = button.dataset.grain; state.period = ''; load().catch((error) => { document.querySelector('#cmmi-status').textContent = error.message; }); }));
-document.querySelectorAll('#dimension-control button').forEach((button) => button.addEventListener('click', () => { document.querySelectorAll('#dimension-control button').forEach((item) => item.classList.toggle('active', item === button)); state.dimension = button.dataset.dimension; load().catch((error) => { document.querySelector('#cmmi-status').textContent = error.message; }); }));
 document.querySelector('#refresh-cmmi').addEventListener('click', refresh);
+document.querySelector('#cancel-cmmi').addEventListener('click', cancelBatch);
 load().catch((error) => { document.querySelector('#cmmi-status').textContent = error.message; });

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>运维工单分析 | 星图 Stella</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='comparison.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='theme.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='ai_insights.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='knowledge_refresh.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='ops_tickets.css') }}">
+</head>
+<body data-default-theme="light">
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="主导航">
+      <a class="brand" href="/"><strong class="brand-primary">星图</strong><span class="brand-secondary">Stella <i class="brand-mark" aria-hidden="true">*</i></span></a>
+      <nav><a class="nav-item" href="/">交付效能看板</a><a class="nav-item" href="/comparison">横向排名</a><a class="nav-item" href="/sa-rankings">SA 效能排名</a><a class="nav-item" href="/workforce">员工与账户</a><a class="nav-item" href="/meetings">沟通管理</a><a class="nav-item" href="/knowledge-assets">产出物</a><a class="nav-item active" aria-current="page" href="/ops-tickets">运维工单</a><a class="nav-item" href="/knowledge-graph">知识图谱</a><a class="nav-item" href="/cmmi-assessment">CMMI 流程评估</a><a class="nav-item" href="/ai-admin">Stella 管理中心</a></nav>
+    </aside>
+    <div class="app-content">
+      <header class="topbar"><span>运维工单分析</span><div class="topbar-actions"><div class="theme-switch" role="group" aria-label="界面主题"><button type="button" data-theme-choice="light">白色</button><button type="button" data-theme-choice="dark">黑暗</button></div><a class="admin-link" href="/ai-admin">Admin</a></div></header>
+      <main>
+        <section class="hero"><p>OPERATIONS INTELLIGENCE</p><h1>运维工单分析</h1><div id="endpoint" class="segment" aria-label="选择工单端"><button class="active" data-value="全部">全部</button><button data-value="B端">B端</button><button data-value="C端">C端</button></div><p id="ops-scope" class="ops-scope">正在读取真实运维工单数据。</p></section>
+        <section class="ops-section">
+          <div class="section-header"><div><h2>运行态势</h2><p>工单量、已解决量与逾期率按创建月份聚合。</p><div class="knowledge-refresh-state" data-knowledge-refresh-status hidden><div class="knowledge-refresh-track"><div class="knowledge-refresh-progress"></div></div><strong class="knowledge-refresh-percent">0%</strong><span class="knowledge-refresh-message"></span></div></div><button id="sync-ops" class="health-button knowledge-refresh-button" data-knowledge-refresh="ops" data-label="归纳为运维知识" type="button">归纳为运维知识</button></div>
+          <div id="kpis" class="metric-cards ops-kpis"></div>
+          <div class="chart-wrap ops-chart-wrap"><button id="ai-ops-trend" class="chart-action" title="智能解读" aria-label="智能解读工单运行态势">✦</button><div id="trend-chart" class="chart" role="img" aria-label="工单量、已解决量与逾期率趋势图"></div></div>
+        </section>
+        <section class="ops-section ops-grid">
+          <div><div class="section-header"><div><h2>分类热点</h2><p>当前月份高频问题分类及逾期暴露。</p></div></div><div class="chart-wrap ops-chart-wrap"><button id="ai-ops-category" class="chart-action" title="智能解读" aria-label="智能解读工单分类热点">✦</button><div id="category-chart" class="chart compact-chart" role="img" aria-label="工单分类占比分布"></div></div></div>
+          <div><div class="section-header"><div><h2>解决组负载</h2><p>按当前月份工单量排序，标出处理中与逾期量。</p></div></div><div class="chart-wrap ops-chart-wrap"><button id="ai-ops-groups" class="chart-action" title="智能解读" aria-label="智能解读解决组负载">✦</button><div id="group-chart" class="chart compact-chart" role="img" aria-label="解决组工单负载对比"></div></div></div>
+        </section>
+        <section class="ops-section">
+          <div class="section-header"><div><h2>状态与风险结构</h2><p>查看当前月份工作状态分布；点击任一状态可获得针对性智能解读。</p></div></div>
+          <div class="chart-wrap ops-chart-wrap"><button id="ai-ops-status" class="chart-action" title="智能解读" aria-label="智能解读工单状态与风险结构">✦</button><div id="status-chart" class="chart status-chart" role="img" aria-label="工单状态与逾期风险结构"></div></div>
+        </section>
+        <section class="ops-section">
+          <div class="section-header"><div><h2>最新工单</h2><p>显示当前筛选端最新创建的工单记录。</p></div></div>
+          <div class="table-wrap ops-table"><table><thead><tr><th>工单</th><th>端</th><th>优先级</th><th>状态</th><th>解决组</th><th>分类</th><th>概述</th><th>逾期</th></tr></thead><tbody id="tickets"></tbody></table></div>
+        </section>
+        <p id="status" class="status-line" aria-live="polite"></p>
+      </main>
+    </div>
+  </div>
+  <script src="{{ url_for('static', filename='echarts.min.js') }}"></script>
+  <script src="{{ url_for('static', filename='theme.js') }}"></script>
+  <script src="{{ url_for('static', filename='ai_insights.js') }}"></script>
+  <script src="{{ url_for('static', filename='knowledge_refresh.js') }}"></script>
+  <script src="{{ url_for('static', filename='ops_tickets.js') }}"></script>
+</body>
+</html>

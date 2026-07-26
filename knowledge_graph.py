@@ -1,4 +1,5 @@
 """Auditable lightweight knowledge graph and lexical vector retrieval."""
+import hashlib
 import json
 import re
 import uuid
@@ -23,12 +24,15 @@ def vectorize(text):
 def score(query_vector, item_vector):
     return sum(query_vector.get(token, 0) * count for token, count in item_vector.items())
 
-def make_document(source_type, title, content, metadata=None, source_ref=None):
-    return {'knowledge_id':'kg_'+uuid.uuid4().hex, 'source_type':source_type, 'title':str(title or '未命名知识'),
+def make_document(source_type, title, content, metadata=None, source_ref=None, stable=False):
+    source_ref = source_ref or ''
+    key = f'{source_type}|{source_ref}|{title}'
+    knowledge_id = 'kg_' + hashlib.sha256(key.encode('utf-8')).hexdigest()[:32] if stable else 'kg_' + uuid.uuid4().hex
+    return {'knowledge_id':knowledge_id, 'source_type':source_type, 'title':str(title or '未命名知识'),
             'content':str(content or '').strip()[:12000], 'metadata':metadata or {}, 'source_ref':source_ref or ''}
 
 def seed_documents():
-    return [make_document('cmmi3_professional', title, content, {'category':'CMMI 3.0 专业知识', 'seed':True}, f'cmmi3:{index}')
+    return [make_document('cmmi3_professional', title, content, {'category':'CMMI 3.0 专业知识', 'seed':True}, f'cmmi3:{index}', stable=True)
             for index, (title, content) in enumerate(CMMI_SEED, 1)]
 
 def row_vector(row):

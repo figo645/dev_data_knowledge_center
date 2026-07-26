@@ -17,6 +17,9 @@ PAGES = {
     '/meetings': {'title': '沟通管理', 'script': 'meetings.js'},
     '/knowledge-assets': {'title': '产出物', 'script': 'knowledge_assets.js'},
     '/knowledge-graph': {'title': '知识图谱', 'script': 'knowledge_graph.js'},
+    '/ops-tickets': {'title': '运维工单分析', 'script': 'ops_tickets.js'},
+    '/devops-tickets': {'title': 'DevOps 工单分析', 'script': 'devops_tickets.js'},
+    '/cab-releases': {'title': 'DevOps 发布治理', 'script': 'cab_releases.js'},
     '/cmmi-assessment': {'title': 'CMMI 流程评估', 'script': 'cmmi_assessment.js'},
     '/ai-admin': {'title': 'Stella 管理中心', 'script': 'ai_admin.js'},
 }
@@ -110,6 +113,39 @@ def test_given_a_workforce_excel_upload_when_a_person_is_added_or_corrected_then
     assert 'CREATE TABLE IF NOT EXISTS workforce_import_batches' in schema
     assert 'CREATE TABLE IF NOT EXISTS workforce_update_logs' in schema
     assert 'workforce_simulated_change_history_202604' in schema
+
+
+def test_given_a_multimodal_knowledge_input_when_it_is_submitted_then_original_evidence_ai_structure_and_vector_ingestion_share_one_pipeline():
+    page = (ROOT / 'templates' / 'knowledge_graph.html').read_text()
+    source = (ROOT / 'static' / 'knowledge_graph.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+    llm = (ROOT / 'llm_insights.py').read_text()
+
+    assert '富文本写作' in page and '语音知识' in page and '网页采集' in page and '文件解析' in page
+    assert 'id="rich-content"' in page and 'id="file-drop"' in page
+    assert 'data-ingest-tab' in page and 'data-ingest-panel' in page
+    assert "'/api/knowledge-graph/refine'" in source
+    assert 'event.dataTransfer.files' in source and 'SpeechRecognition' in source
+    assert 'def structure_knowledge' in backend and 'def web_page_text' in backend
+    assert "@app.post('/api/knowledge-graph/refine')" in backend
+    assert "'ai_structure_mode':ai_mode" in backend
+    assert "context.get('assessment_kind') == 'knowledge_ingestion'" in llm
+    assert '原始内容' in llm and '可检索知识' in llm
+
+
+def test_given_the_delivery_coupled_workforce_simulation_when_staffing_is_regenerated_then_headcount_and_monthly_rotation_follow_the_requested_organization_trajectory():
+    import simulate_workforce
+    from datetime import date
+
+    assert simulate_workforce.organizational_headcount(date(2024, 1, 1)) == 300
+    assert simulate_workforce.organizational_headcount(date(2024, 12, 1)) == 600
+    assert simulate_workforce.organizational_headcount(date(2026, 1, 1)) == 200
+    source = (ROOT / 'simulate_workforce.py').read_text()
+    assert "if month.year >= 2025" in source
+    assert "desired_rate = 0.10 + (month.month % 6) / 100" in source
+    assert 'Preserve people in their existing team first' in source
+    assert 'allocate_team_capacity(signals, organizational_headcount(month))' in source
+    assert '0.70 * targets[team] + 0.30 * previous.get(team, 0)' in source
 
 
 @pytest.mark.parametrize(('route', 'expectation'), PAGES.items())
@@ -376,3 +412,130 @@ def test_given_quarter_or_year_dashboard_grain_when_governance_is_requested_then
 ))
 def test_given_a_page_module_when_built_then_its_required_client_contract_is_present(asset, marker):
     assert marker in (ROOT / asset).read_text()
+
+
+def test_given_the_ops_ticket_analysis_page_when_opened_then_each_operational_chart_has_stella_interpretation():
+    template = (ROOT / 'templates' / 'ops_tickets.html').read_text()
+    source = (ROOT / 'static' / 'ops_tickets.js').read_text()
+    styles = (ROOT / 'static' / 'ops_tickets.css').read_text()
+
+    for chart_id in ('ai-ops-trend', 'ai-ops-category', 'ai-ops-groups', 'ai-ops-status'):
+        assert chart_id in template
+    assert 'bindChartInsight' in source
+    assert "assessment_kind:'ops_ticket_analysis'" in source
+    assert "categoryChart.on('click'" in source
+    assert "groupChart.on('click'" in source
+    assert 'statusChart.on(\'click\'' in source
+    assert '.ops-grid' in styles and '.ops-kpis' in styles
+
+
+def test_given_system_knowledge_when_relation_rebuild_is_requested_then_stella_judges_auditable_cross_source_links():
+    page = (ROOT / 'templates' / 'knowledge_graph.html').read_text()
+    source = (ROOT / 'static' / 'knowledge_graph.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+    schema = (ROOT / 'meeting_schema.sql').read_text()
+    prompt = (ROOT / 'llm_insights.py').read_text()
+
+    assert 'AI 重组语义关系' in page
+    assert '/api/knowledge-graph/rebuild-relations' in source
+    assert 'knowledge_relationship_rebuild' in backend and 'knowledge_relationship_rebuild' in prompt
+    assert 'to_knowledge_id' in schema and 'confidence' in schema and "method='llm'" in backend
+    assert "ON CONFLICT (knowledge_id) DO UPDATE" in backend
+
+
+def test_given_a_c_or_b_endpoint_when_ops_data_is_requested_then_eav_trend_and_fact_breakdowns_share_that_endpoint_scope(monkeypatch):
+    statements = []
+    def fake_query(sql):
+        statements.append(sql)
+        if 'SELECT to_char' in sql:
+            return [{'label':'2026-01'}]
+        if 'metric_key, metric_value' in sql:
+            return [{'metric_key':'ticket_count','metric_value':'10'}]
+        if 'period_label, period_start' in sql:
+            return [{'period_label':'2026-01','period_start':'2026-01-01','ticket_count':'10','resolved_count':'8','overdue_rate':'4'}]
+        if 'coalesce(nullif(category_1' in sql:
+            return [{'name':'告警','value':'6','overdue_count':'1'}]
+        if 'coalesce(nullif(resolution_group' in sql:
+            return [{'name':'平台组','ticket_count':'10','overdue_count':'1','active_count':'2'}]
+        if 'coalesce(nullif(status' in sql:
+            return [{'name':'已解决','value':'8','overdue_count':'0'}]
+        return []
+    monkeypatch.setattr(web_app, 'query', fake_query)
+    response = web_app.app.test_client().get('/api/ops-tickets?endpoint=C%E7%AB%AF')
+    assert response.status_code == 200
+    assert response.get_json()['endpoint'] == 'C端'
+    assert any("dimension_type='endpoint'" in statement and "dimension_value='C端'" in statement for statement in statements)
+    assert any("endpoint='C端'" in statement for statement in statements if 'FROM ops_tickets' in statement)
+
+
+def test_given_the_devops_ticket_analysis_page_when_opened_then_each_chart_has_stella_interpretation_and_real_source_contracts():
+    template = (ROOT / 'templates' / 'devops_tickets.html').read_text()
+    source = (ROOT / 'static' / 'devops_tickets.js').read_text()
+    importer = (ROOT / 'load_devops_tickets.py').read_text()
+    schema = (ROOT / 'meeting_schema.sql').read_text()
+
+    for chart_id in ('ai-devops-trend', 'ai-devops-environment', 'ai-devops-assignee', 'ai-devops-status'):
+        assert chart_id in template
+    assert "assessment_kind:'devops_ticket_analysis'" in source
+    assert 'environmentChart.on' in source and 'assigneeChart.on' in source and 'statusChart.on' in source
+    assert "pd.read_html(path, encoding='utf-8')" in importer
+    assert 'CREATE TABLE IF NOT EXISTS devops_tickets' in schema
+    assert 'CREATE TABLE IF NOT EXISTS devops_ticket_eav' in schema
+    assert 'refresh_devops_ticket_eav' in schema
+
+
+def test_given_a_devops_issue_type_when_data_is_requested_then_eav_trend_and_fact_breakdowns_share_that_type_scope(monkeypatch):
+    statements = []
+    def fake_query(sql):
+        statements.append(sql)
+        if 'SELECT to_char' in sql:
+            return [{'label':'2026-04'}]
+        if 'metric_key, metric_value' in sql:
+            return [{'metric_key':'ticket_count','metric_value':'12'}]
+        if 'period_label, period_start' in sql:
+            return [{'period_label':'2026-04','period_start':'2026-04-01','ticket_count':'12','completed_count':'10','active_count':'2','avg_resolution_hours':'16'}]
+        if 'coalesce(nullif(environment' in sql:
+            return [{'name':'UAT测试环境','value':'7','active_count':'1'}]
+        if 'coalesce(nullif(assignee' in sql:
+            return [{'name':'张三','ticket_count':'12','active_count':'2','critical_count':'1'}]
+        if 'coalesce(nullif(status' in sql:
+            return [{'name':'Done','value':'10','critical_count':'1'}]
+        return []
+    monkeypatch.setattr(web_app, 'query', fake_query)
+    response = web_app.app.test_client().get('/api/devops-tickets?issue_type=DevOps%E5%8F%91%E5%B8%83%E5%B7%A5%E5%8D%95')
+    assert response.status_code == 200
+    assert response.get_json()['issue_type'] == 'DevOps发布工单'
+    assert any("dimension_type='issue_type'" in statement and "dimension_value='DevOps发布工单'" in statement for statement in statements)
+    assert any("issue_type='DevOps发布工单'" in statement for statement in statements if 'FROM devops_tickets' in statement)
+
+
+def test_given_the_cab_release_governance_page_when_opened_then_each_chart_has_stella_and_cab_source_contracts():
+    page = (ROOT / 'templates' / 'cab_releases.html').read_text()
+    source = (ROOT / 'static' / 'cab_releases.js').read_text()
+    schema = (ROOT / 'meeting_schema.sql').read_text()
+    importer = (ROOT / 'load_cab_releases.py').read_text()
+    for chart_id in ('ai-cab-trend', 'ai-cab-category', 'ai-cab-team', 'ai-cab-approval'):
+        assert chart_id in page
+    assert "assessment_kind:'cab_release_governance'" in source
+    assert 'CREATE TABLE IF NOT EXISTS cab_release_tickets' in schema
+    assert 'refresh_cab_release_ticket_eav' in schema
+    assert "pd.read_excel(SOURCE,dtype=object)" in importer
+
+
+def test_given_a_knowledge_refresh_request_when_started_then_it_is_a_persistent_background_job_with_visible_progress_on_every_source_page():
+    backend = (ROOT / 'app.py').read_text()
+    schema = (ROOT / 'meeting_schema.sql').read_text()
+    shared = (ROOT / 'static' / 'knowledge_refresh.js').read_text()
+    theme = (ROOT / 'static' / 'theme.js').read_text()
+    styles = (ROOT / 'static' / 'theme.css').read_text()
+
+    assert 'CREATE TABLE IF NOT EXISTS knowledge_refresh_jobs' in schema
+    assert 'KNOWLEDGE_REFRESH_QUEUE' in backend and 'knowledge_refresh_worker' in backend
+    assert "@app.post('/api/knowledge-refresh/jobs')" in backend
+    assert "@app.get('/api/knowledge-refresh/jobs/latest')" in backend
+    assert 'setInterval' in shared and 'knowledge-refresh-progress' in shared
+    assert "'sync-system':'system'" in theme and "'sync-cab':'cab'" in theme
+    assert '.knowledge-refresh-button' in styles and '.knowledge-refresh-state' in styles
+    for template in ('ops_tickets.html', 'devops_tickets.html'):
+        body = (ROOT / 'templates' / template).read_text()
+        assert 'data-knowledge-refresh-status' in body and 'knowledge_refresh.js' in body

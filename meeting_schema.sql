@@ -79,6 +79,19 @@ CREATE TABLE IF NOT EXISTS meeting_cmmi_assessment_batches (
 ALTER TABLE meeting_cmmi_assessment_jobs ADD COLUMN IF NOT EXISTS batch_id text REFERENCES meeting_cmmi_assessment_batches(batch_id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS meeting_cmmi_assessment_jobs_batch_idx ON meeting_cmmi_assessment_jobs (batch_id, created_at);
 
+-- A stopped batch preserves its audit trail while preventing pending work from
+-- generating or replacing additional assessment snapshots.
+ALTER TABLE meeting_cmmi_assessment_batches
+    DROP CONSTRAINT IF EXISTS meeting_cmmi_assessment_batches_status_check;
+ALTER TABLE meeting_cmmi_assessment_batches
+    ADD CONSTRAINT meeting_cmmi_assessment_batches_status_check
+    CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled'));
+ALTER TABLE meeting_cmmi_assessment_jobs
+    DROP CONSTRAINT IF EXISTS meeting_cmmi_assessment_jobs_status_check;
+ALTER TABLE meeting_cmmi_assessment_jobs
+    ADD CONSTRAINT meeting_cmmi_assessment_jobs_status_check
+    CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled'));
+
 -- Existing installations created the first CMMI module before organization-level
 -- assessment was introduced. Keep the migration idempotent while widening scope.
 ALTER TABLE meeting_cmmi_assessment_snapshots
@@ -178,6 +191,11 @@ CREATE TABLE IF NOT EXISTS knowledge_graph_edges (
     weight numeric(5,2) NOT NULL DEFAULT 1,
     UNIQUE (from_knowledge_id, to_label, relation_type)
 );
+ALTER TABLE knowledge_graph_edges ADD COLUMN IF NOT EXISTS to_knowledge_id text REFERENCES knowledge_documents(knowledge_id) ON DELETE CASCADE;
+ALTER TABLE knowledge_graph_edges ADD COLUMN IF NOT EXISTS method text NOT NULL DEFAULT 'system';
+ALTER TABLE knowledge_graph_edges ADD COLUMN IF NOT EXISTS confidence numeric(4,2);
+ALTER TABLE knowledge_graph_edges ADD COLUMN IF NOT EXISTS evidence text;
+CREATE INDEX IF NOT EXISTS knowledge_graph_edges_target_idx ON knowledge_graph_edges (to_knowledge_id, method);
 
 -- Workforce identities are simulated and replaceable by an approved HR/account
 -- feed. Their monthly team allocations are coupled to delivery team/month
@@ -240,6 +258,192 @@ CREATE TABLE IF NOT EXISTS workforce_update_logs (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS workforce_update_logs_history_idx ON workforce_update_logs (batch_id, employee_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ops_tickets (
+    ticket_id text PRIMARY KEY,
+    endpoint text NOT NULL CHECK (endpoint IN ('B端','C端')),
+    created_at timestamp NOT NULL,
+    priority text,
+    status text,
+    resolution_group text,
+    assignee text,
+    category_1 text,
+    category_2 text,
+    category_3 text,
+    category_4 text,
+    ticket_type text,
+    source_channel text,
+    summary text,
+    detail text,
+    overdue boolean NOT NULL DEFAULT false,
+    vip boolean NOT NULL DEFAULT false,
+    raw_data jsonb NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE INDEX IF NOT EXISTS ops_tickets_reporting_idx ON ops_tickets (created_at, endpoint, resolution_group, category_1, status);
+CREATE TABLE IF NOT EXISTS ops_ticket_eav (
+    time_grain text NOT NULL CHECK (time_grain IN ('month','week','quarter','year')),
+    period_start date NOT NULL,
+    period_label text NOT NULL,
+    dimension_type text NOT NULL CHECK (dimension_type IN ('all','endpoint','resolution_group','category')),
+    dimension_value text NOT NULL,
+    metric_key text NOT NULL CHECK (metric_key IN ('ticket_count','resolved_count','overdue_count','overdue_rate','vip_count','active_count')),
+    metric_value numeric NOT NULL,
+    PRIMARY KEY (time_grain,period_start,period_label,dimension_type,dimension_value,metric_key)
+);
+CREATE INDEX IF NOT EXISTS ops_ticket_eav_reporting_idx ON ops_ticket_eav (time_grain,period_start,dimension_type,dimension_value);
+CREATE OR REPLACE FUNCTION refresh_ops_ticket_eav() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  TRUNCATE ops_ticket_eav;
+  INSERT INTO ops_ticket_eav (time_grain,period_start,period_label,dimension_type,dimension_value,metric_key,metric_value)
+  WITH periodized AS (
+    SELECT 'month'::text time_grain,date_trunc('month',created_at)::date period_start,to_char(created_at,'YYYY-MM') period_label,* FROM ops_tickets
+    UNION ALL SELECT 'week',date_trunc('week',created_at)::date,to_char(created_at,'IYYY-"W"IW'),* FROM ops_tickets
+    UNION ALL SELECT 'quarter',date_trunc('quarter',created_at)::date,to_char(created_at,'YYYY')||'-Q'||extract(quarter FROM created_at),* FROM ops_tickets
+    UNION ALL SELECT 'year',date_trunc('year',created_at)::date,to_char(created_at,'YYYY'),* FROM ops_tickets
+  ), aggregate AS (
+    SELECT time_grain,period_start,period_label,d.dimension_type,d.dimension_value,count(*)::numeric ticket_count,
+      count(*) FILTER (WHERE status IN ('已解决','已关闭','Closed','Resolved'))::numeric resolved_count,
+      count(*) FILTER (WHERE overdue)::numeric overdue_count,count(*) FILTER (WHERE vip)::numeric vip_count,
+      count(*) FILTER (WHERE status NOT IN ('已解决','已关闭','Closed','Resolved'))::numeric active_count
+    FROM periodized p CROSS JOIN LATERAL (VALUES ('all'::text,'全部'::text),('endpoint',p.endpoint),('resolution_group',coalesce(nullif(p.resolution_group,''),'未分配解决组')),('category',coalesce(nullif(p.category_1,''),'未分类'))) d(dimension_type,dimension_value)
+    GROUP BY 1,2,3,4,5
+  ) SELECT time_grain,period_start,period_label,dimension_type,dimension_value,key,value FROM aggregate CROSS JOIN LATERAL (VALUES
+    ('ticket_count',ticket_count),('resolved_count',resolved_count),('overdue_count',overdue_count),('overdue_rate',round(100*overdue_count/nullif(ticket_count,0),2)),('vip_count',vip_count),('active_count',active_count)) metric(key,value);
+END $$;
+
+ALTER TABLE knowledge_documents DROP CONSTRAINT IF EXISTS knowledge_documents_source_type_check;
+ALTER TABLE knowledge_documents ADD CONSTRAINT knowledge_documents_source_type_check CHECK (source_type IN ('cmmi3_professional','knowledge_asset','communication','delivery_efficiency','user_url','user_file','user_text','user_voice','ops_ticket_b','ops_ticket_c','devops_ticket','cab_release'));
+
+-- CAB change-management release records are a separate governance source from Jira DevOps tickets.
+CREATE TABLE IF NOT EXISTS cab_release_tickets (
+    release_id text PRIMARY KEY,
+    created_at timestamp NOT NULL,
+    updated_at timestamp,
+    release_type text,
+    release_category text,
+    workflow_stage text,
+    release_status text,
+    submit_team text,
+    project_name text,
+    service_name text,
+    submitter text,
+    release_owner text,
+    approver_team text,
+    online_approval_result text,
+    ops_approval_result text,
+    gray_release boolean,
+    hotfix_type text,
+    summary text,
+    issue_description text,
+    raw_data jsonb NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE INDEX IF NOT EXISTS cab_release_tickets_reporting_idx ON cab_release_tickets (created_at, release_type, release_category, submit_team, online_approval_result);
+CREATE TABLE IF NOT EXISTS cab_release_ticket_eav (
+    time_grain text NOT NULL CHECK (time_grain IN ('month','week','quarter','year')),
+    period_start date NOT NULL,
+    period_label text NOT NULL,
+    dimension_type text NOT NULL CHECK (dimension_type IN ('all','release_type','release_category','submit_team')),
+    dimension_value text NOT NULL,
+    metric_key text NOT NULL CHECK (metric_key IN ('release_count','approved_count','pending_count','rejected_count','hotfix_count','gray_count','success_count')),
+    metric_value numeric NOT NULL,
+    PRIMARY KEY (time_grain,period_start,period_label,dimension_type,dimension_value,metric_key)
+);
+CREATE INDEX IF NOT EXISTS cab_release_ticket_eav_reporting_idx ON cab_release_ticket_eav (time_grain,period_start,dimension_type,dimension_value);
+CREATE OR REPLACE FUNCTION refresh_cab_release_ticket_eav() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  TRUNCATE cab_release_ticket_eav;
+  INSERT INTO cab_release_ticket_eav (time_grain,period_start,period_label,dimension_type,dimension_value,metric_key,metric_value)
+  WITH periodized AS (
+    SELECT 'month'::text time_grain,date_trunc('month',created_at)::date period_start,to_char(created_at,'YYYY-MM') period_label,* FROM cab_release_tickets
+    UNION ALL SELECT 'week',date_trunc('week',created_at)::date,to_char(created_at,'IYYY-"W"IW'),* FROM cab_release_tickets
+    UNION ALL SELECT 'quarter',date_trunc('quarter',created_at)::date,to_char(created_at,'YYYY')||'-Q'||extract(quarter FROM created_at),* FROM cab_release_tickets
+    UNION ALL SELECT 'year',date_trunc('year',created_at)::date,to_char(created_at,'YYYY'),* FROM cab_release_tickets
+  ), aggregate AS (
+    SELECT time_grain,period_start,period_label,d.dimension_type,d.dimension_value,count(*)::numeric release_count,
+      count(*) FILTER (WHERE online_approval_result='审批通过')::numeric approved_count,
+      count(*) FILTER (WHERE online_approval_result IN ('未审批','审批中') OR online_approval_result IS NULL) ::numeric pending_count,
+      count(*) FILTER (WHERE online_approval_result='审批拒绝')::numeric rejected_count,
+      count(*) FILTER (WHERE lower(coalesce(release_category,''))='hotfix' OR release_category='紧急发布')::numeric hotfix_count,
+      count(*) FILTER (WHERE gray_release)::numeric gray_count,
+      count(*) FILTER (WHERE release_status='发版成功')::numeric success_count
+    FROM periodized p CROSS JOIN LATERAL (VALUES ('all'::text,'全部'::text),('release_type',coalesce(nullif(p.release_type,''),'未填写类型')),('release_category',coalesce(nullif(p.release_category,''),'未分类')),('submit_team',coalesce(nullif(p.submit_team,''),'未填写团队'))) d(dimension_type,dimension_value)
+    GROUP BY 1,2,3,4,5
+  ) SELECT time_grain,period_start,period_label,dimension_type,dimension_value,key,value FROM aggregate CROSS JOIN LATERAL (VALUES
+    ('release_count',release_count),('approved_count',approved_count),('pending_count',pending_count),('rejected_count',rejected_count),('hotfix_count',hotfix_count),('gray_count',gray_count),('success_count',success_count)
+  ) metric(key,value);
+END $$;
+
+CREATE TABLE IF NOT EXISTS knowledge_refresh_jobs (
+    job_id text PRIMARY KEY,
+    job_type text NOT NULL CHECK (job_type IN ('system','ops','devops','cab')),
+    status text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','completed','failed')),
+    phase text NOT NULL DEFAULT 'queued',
+    progress integer NOT NULL DEFAULT 0 CHECK (progress BETWEEN 0 AND 100),
+    message text NOT NULL DEFAULT '已加入知识刷新队列。',
+    document_count integer NOT NULL DEFAULT 0,
+    error_message text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    started_at timestamptz,
+    completed_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS knowledge_refresh_jobs_lookup_idx ON knowledge_refresh_jobs (job_type, created_at DESC);
+
+-- DevOps Jira export: the source's Created time is the incoming-work time axis.
+CREATE TABLE IF NOT EXISTS devops_tickets (
+    ticket_id text PRIMARY KEY,
+    environment text,
+    delivery_team text,
+    issue_type text NOT NULL,
+    status text,
+    project text,
+    priority text,
+    assignee text,
+    reporter text,
+    sprint text,
+    summary text,
+    description text,
+    created_at timestamp NOT NULL,
+    updated_at timestamp,
+    resolved_at timestamp,
+    raw_data jsonb NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE INDEX IF NOT EXISTS devops_tickets_reporting_idx ON devops_tickets (created_at, issue_type, status, project, environment, assignee);
+CREATE TABLE IF NOT EXISTS devops_ticket_eav (
+    time_grain text NOT NULL CHECK (time_grain IN ('month','week','quarter','year')),
+    period_start date NOT NULL,
+    period_label text NOT NULL,
+    dimension_type text NOT NULL CHECK (dimension_type IN ('all','issue_type','environment','project','assignee')),
+    dimension_value text NOT NULL,
+    metric_key text NOT NULL CHECK (metric_key IN ('ticket_count','completed_count','active_count','critical_count','avg_resolution_hours')),
+    metric_value numeric NOT NULL,
+    PRIMARY KEY (time_grain,period_start,period_label,dimension_type,dimension_value,metric_key)
+);
+CREATE INDEX IF NOT EXISTS devops_ticket_eav_reporting_idx ON devops_ticket_eav (time_grain,period_start,dimension_type,dimension_value);
+CREATE OR REPLACE FUNCTION refresh_devops_ticket_eav() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  TRUNCATE devops_ticket_eav;
+  INSERT INTO devops_ticket_eav (time_grain,period_start,period_label,dimension_type,dimension_value,metric_key,metric_value)
+  WITH periodized AS (
+    SELECT 'month'::text time_grain,date_trunc('month',created_at)::date period_start,to_char(created_at,'YYYY-MM') period_label,* FROM devops_tickets
+    UNION ALL SELECT 'week',date_trunc('week',created_at)::date,to_char(created_at,'IYYY-"W"IW'),* FROM devops_tickets
+    UNION ALL SELECT 'quarter',date_trunc('quarter',created_at)::date,to_char(created_at,'YYYY')||'-Q'||extract(quarter FROM created_at),* FROM devops_tickets
+    UNION ALL SELECT 'year',date_trunc('year',created_at)::date,to_char(created_at,'YYYY'),* FROM devops_tickets
+  ), aggregate AS (
+    SELECT time_grain,period_start,period_label,d.dimension_type,d.dimension_value,
+      count(*)::numeric ticket_count,
+      count(*) FILTER (WHERE resolved_at IS NOT NULL OR status IN ('Done','任务完成 v1.0'))::numeric completed_count,
+      count(*) FILTER (WHERE resolved_at IS NULL AND status NOT IN ('Done','任务完成 v1.0','无效工单'))::numeric active_count,
+      count(*) FILTER (WHERE priority IN ('Critical: P1','High: P2'))::numeric critical_count,
+      round(avg(extract(epoch FROM (resolved_at-created_at))/3600) FILTER (WHERE resolved_at >= created_at),2) avg_resolution_hours
+    FROM periodized p CROSS JOIN LATERAL (VALUES
+      ('all'::text,'全部'::text),('issue_type',coalesce(nullif(p.issue_type,''),'未分类')),
+      ('environment',coalesce(nullif(p.environment,''),'未填写环境')),('project',coalesce(nullif(p.project,''),'未填写项目')),
+      ('assignee',coalesce(nullif(p.assignee,''),'未分配负责人'))
+    ) d(dimension_type,dimension_value) GROUP BY 1,2,3,4,5
+  ) SELECT time_grain,period_start,period_label,dimension_type,dimension_value,key,coalesce(value,0) FROM aggregate CROSS JOIN LATERAL (VALUES
+    ('ticket_count',ticket_count),('completed_count',completed_count),('active_count',active_count),('critical_count',critical_count),('avg_resolution_hours',avg_resolution_hours)
+  ) metric(key,value);
+END $$;
 
 INSERT INTO workforce_import_batches (batch_id,source_filename,row_count,inserted_count,updated_count,skipped_count,source_kind,note,uploaded_at)
 SELECT 'workforce_simulated_change_history_202604','模拟人员调整台账.xlsx',6,1,5,0,'simulation','用于展示人员、组织和账户的更新留痕。','2026-04-08 09:30:00+08'

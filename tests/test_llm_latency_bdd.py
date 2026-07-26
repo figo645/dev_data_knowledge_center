@@ -156,8 +156,8 @@ def test_given_cmmi_module_when_opened_then_it_has_a_dedicated_route_and_no_meet
     meetings = client.get('/meetings')
     assert page.status_code == 200
     assert 'AI 与 CMMI 3.0 专家联合初筛' in page.get_data(as_text=True)
-    assert '刷新 PA 初筛' in page.get_data(as_text=True)
-    assert '刷新 PA 初筛' not in meetings.get_data(as_text=True)
+    assert '进入 PA 初筛队列' in page.get_data(as_text=True)
+    assert '进入 PA 初筛队列' not in meetings.get_data(as_text=True)
 
 def test_given_chart_or_ai_context_when_rendered_then_story_point_unit_is_not_injected():
     static_dir = Path(__file__).resolve().parents[1] / "static"
@@ -412,6 +412,67 @@ def test_given_cmmi_pa_page_when_rendered_then_one_refresh_is_explicitly_a_grain
     assert 'pollBatch' in source
     assert '全部${grainLabel}周期' in source
     assert '团队级 PA 要求覆盖矩阵' in source
+
+def test_given_cmmi_evidence_command_board_when_opened_then_organization_scope_is_fixed_and_team_details_are_clickable():
+    root = Path(__file__).resolve().parents[1]
+    template = (root / 'templates' / 'cmmi_assessment.html').read_text()
+    source = (root / 'static' / 'cmmi_assessment.js').read_text()
+    assert 'dimension-control' not in template
+    assert 'data-dimension="team"' not in template
+    assert "dimension: 'organization'" in source
+    assert 'showTeamAssessment(entity.name)' in source
+    assert 'team-assessment-detail' in template
+    assert '/api/meetings/cmmi-assessment/team-detail?' in source
+
+def test_given_a_pa_refresh_when_it_is_submitted_then_queue_state_is_server_restorable_and_stoppable():
+    root = Path(__file__).resolve().parents[1]
+    template = (root / 'templates' / 'cmmi_assessment.html').read_text()
+    source = (root / 'static' / 'cmmi_assessment.js').read_text()
+    backend = (root / 'app.py').read_text()
+    schema = (root / 'meeting_schema.sql').read_text()
+    assert '进入 PA 初筛队列' in template
+    assert '停止队列' in template
+    assert 'batches/latest' in source and 'restoreBatch' in source
+    assert 'batches/${batchId}/cancel' in source
+    assert "status='cancelled'" in backend
+    assert "'cancelled'" in schema
+
+def test_given_an_active_pa_batch_when_user_stops_it_then_queued_jobs_are_cancelled(monkeypatch):
+    statements = []
+    def fake_query(sql):
+        statements.append(sql)
+        if 'SELECT status FROM meeting_cmmi_assessment_batches' in sql:
+            return [{'status':'running'}]
+        return []
+    monkeypatch.setattr(web_app, 'query', fake_query)
+    response = web_app.app.test_client().post('/api/meetings/cmmi-assessment/batches/cmmi_batch123/cancel')
+    assert response.status_code == 200
+    assert response.get_json()['status'] == 'cancelled'
+    assert any("status='cancelled'" in statement and "status='queued'" in statement for statement in statements)
+
+def test_given_a_team_matrix_row_when_detail_is_requested_then_only_team_scoped_evidence_is_returned(monkeypatch):
+    def fake_query(sql):
+        if 'FROM meeting_metric_eav' in sql:
+            return [{'meeting_count': '8', 'meeting_hours': '6.5', 'average_quality_score': '4.1', 'average_risk_score': '2.2', 'action_item_count': '4', 'compliance_rate': '92'}]
+        if 'FROM meeting_records' in sql:
+            return [{'meeting_type': 'Sprint Planning', 'meeting_count': '3', 'meeting_hours': '2.5'}]
+        if 'FROM cmmi_communication_evidence' in sql:
+            return [{'evidence_count': '2', 'closed_actions': '1'}]
+        if 'FROM metric_eav' in sql:
+            return [{'throughput': '34', 'defect_rate': '2'}]
+        if 'FROM metric_settings' in sql:
+            return []
+        return []
+    monkeypatch.setattr(web_app, 'query', fake_query)
+    response = web_app.app.test_client().get('/api/meetings/cmmi-assessment/team-detail?grain=month&period=2026-04-01&team=平台团队')
+    assert response.status_code == 200
+    detail = response.get_json()['detail']
+    assert detail['team'] == '平台团队'
+    assert detail['efficiency']['throughput'] == '34'
+    assert detail['notice'].startswith('团队级过程观察')
+    assert all(domain['code'] != 'MPA' for domain in detail['process_domains'])
+    assert detail['recommendations']
+    assert all('产出物' not in recommendation for recommendation in detail['recommendations'])
 
 def test_given_cmmi_pa_report_when_rendered_then_it_never_presents_simulated_scores_as_maturity_ratings():
     source = (Path(__file__).resolve().parents[1] / 'static' / 'cmmi_assessment.js').read_text()
