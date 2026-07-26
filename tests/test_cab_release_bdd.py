@@ -3,7 +3,7 @@ import os
 import subprocess
 
 PSQL = os.getenv('PSQL_BIN', '/opt/homebrew/bin/psql')
-DATABASE_URL = os.getenv('DATABASE_URL', 'postgresql://127.0.0.1:55432/jira_delivery_metrics')
+DATABASE_URL = os.getenv('DATABASE_URL', 'postgresql:///jira_delivery_metrics?host=/tmp&port=5432')
 
 def query_one(sql):
     result = subprocess.run([PSQL, DATABASE_URL, '--csv', '-v', 'ON_ERROR_STOP=1', '-c', sql], text=True, capture_output=True, check=True)

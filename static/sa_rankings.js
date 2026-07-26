@@ -7,6 +7,7 @@ const strip = document.querySelector('#period-strip');
 const teamRows = document.querySelector('#team-rows');
 const architectCards = document.querySelector('#architect-cards');
 const architectDetail = document.querySelector('#architect-detail');
+const loadStatus = document.querySelector('#sa-load-status');
 const maskName = (name) => name && name !== '未映射 SA' ? `${String(name).trim().charAt(0)}*` : '未映射';
 const metricValue = (value) => value == null || value === '' ? '--' : fmt.format(value);
 
@@ -20,10 +21,22 @@ function showArchitectDetail(architect, teams) {
 
 async function load() {
   const params = new URLSearchParams({ grain, period: selectedPeriod });
-  data = await (await fetch(`/api/sa-rankings?${params}`, { cache: 'no-store' })).json();
-  selectedPeriod = data.period;
-  renderPeriodStrip();
-  render();
+  loadStatus.textContent = '正在读取数据库中的 SA 排名数据。';
+  try {
+    const response = await fetch(`/api/sa-rankings?${params}`, { cache: 'no-store' });
+    if (!response.ok) throw new Error(`服务返回 ${response.status}`);
+    data = await response.json();
+    if (!data.rows?.length) throw new Error('当前周期没有 SA 排名记录');
+    selectedPeriod = data.period;
+    renderPeriodStrip();
+    render();
+    loadStatus.textContent = `已加载 ${data.rows.filter(row => row.entity_type === 'architect').length} 位架构师和 ${data.rows.filter(row => row.entity_type === 'team').length} 个团队的数据库排名。`;
+  } catch (error) {
+    loadStatus.textContent = `SA 排名数据暂不可用：${error.message}。请确认 Flask 服务与 PostgreSQL 已启动后刷新页面。`;
+    architectCards.replaceChildren();
+    teamRows.innerHTML = '<tr><td colspan="8">排名数据暂不可用。</td></tr>';
+    chart?.clear();
+  }
 }
 
 function renderPeriodStrip() {

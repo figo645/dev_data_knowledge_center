@@ -108,6 +108,55 @@ def test_given_gemma_stream_when_request_is_built_then_content_is_yielded_before
     assert "".join(event["data"].get("text", "") for event in events) == "现状：指标稳定"
     assert events[-1]["data"]["status"] == "completed"
 
+
+def test_given_local_ollama_without_an_api_key_when_streaming_then_qwen3_is_called_over_the_openai_compatible_endpoint(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(insights, "_config", lambda: {"api_key":"", "base_url":"http://127.0.0.1:11434/v1", "model":"qwen3:4b", "timeout_seconds":0})
+    monkeypatch.setattr(insights, "log_usage", lambda *args, **kwargs: None)
+    monkeypatch.setattr(insights, "log_workflow", lambda *args, **kwargs: None)
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["headers"] = dict(request.header_items())
+        captured["body"] = json.loads(request.data)
+        return FakeStreamResponse()
+    monkeypatch.setattr(insights, "urlopen", fake_urlopen)
+
+    events = list(insights.analyze_stream({"title":"本地模型验证"}))
+
+    assert "qwen3:4b" in insights.SUPPORTED_MODELS
+    assert captured["url"] == "http://127.0.0.1:11434/v1/chat/completions"
+    assert captured["body"]["model"] == "qwen3:4b"
+    assert captured["body"]["max_tokens"] == 2048
+    assert [message["role"] for message in captured["body"]["messages"]] == ["system", "user"]
+    assert not any(key.lower() == "authorization" for key in captured["headers"])
+    assert events[-1]["data"]["status"] == "completed"
+
+
+def test_given_qwen3_thinking_only_stream_when_no_final_content_exists_then_the_fallback_explains_the_model_constraint(monkeypatch):
+    class ReasoningOnlyResponse:
+        def __iter__(self):
+            return iter([b'data: {"choices":[{"delta":{"reasoning":"internal"}}]}\n\n', b'data: [DONE]\n\n'])
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+    monkeypatch.setattr(insights, "_config", lambda: {"api_key":"", "base_url":"http://127.0.0.1:11434/v1", "model":"qwen3:4b", "timeout_seconds":0})
+    monkeypatch.setattr(insights, "log_usage", lambda *args, **kwargs: None)
+    monkeypatch.setattr(insights, "log_workflow", lambda *args, **kwargs: None)
+    monkeypatch.setattr(insights, "urlopen", lambda request, timeout: ReasoningOnlyResponse())
+
+    events = list(insights.analyze_stream({"title":"Thinking 模型边界"}))
+
+    assert events[-1]["data"]["status"] == "fallback"
+    assert "Thinking 权重" in events[-1]["data"]["warning"]
+    assert "未返回结果" not in events[-1]["data"]["warning"]
+
+
+def test_given_qwen3_thinking_model_when_a_chart_requests_its_normal_budget_then_the_adapter_reserves_enough_tokens_for_final_content():
+    local = {"api_key":"", "base_url":"http://127.0.0.1:11434/v1", "model":"qwen3:4b"}
+    remote = {"api_key":"key", "base_url":"http://model/api", "model":"gemma4:31b-it-q8_0"}
+
+    assert insights._max_output_tokens({"max_tokens":320}, local) == 2048
+    assert insights._max_output_tokens({"max_tokens":320}, remote) == 320
+
 def test_given_chart_stream_api_when_model_yields_events_then_sse_contract_is_stable(monkeypatch):
     monkeypatch.setattr(web_app, "analyze_stream", lambda context: iter([
         {"event":"meta", "data":{"request_id":"llm_stream123", "status":"started"}},
@@ -360,7 +409,7 @@ def test_given_evidence_modules_when_rendered_then_uploads_are_separated_from_cm
     assert 'loadInputStatus' in source
     assert 'renderGovernanceVisual(source, snapshot.assessment' in source
     assert '组织级 PA 要求覆盖矩阵' in source
-    assert '团队 / 项目集会议热度矩阵' in source
+    assert '团队过程协同成熟度观察' in source
 
 def test_given_knowledge_assets_route_when_opened_then_it_exposes_organization_only_upload_boundary():
     response = web_app.app.test_client().get('/knowledge-assets')
@@ -412,6 +461,7 @@ def test_given_cmmi_pa_page_when_rendered_then_one_refresh_is_explicitly_a_grain
     assert 'pollBatch' in source
     assert '全部${grainLabel}周期' in source
     assert '团队级 PA 要求覆盖矩阵' in source
+    assert 'availablePeriods.has(state.period)' in source
 
 def test_given_cmmi_evidence_command_board_when_opened_then_organization_scope_is_fixed_and_team_details_are_clickable():
     root = Path(__file__).resolve().parents[1]

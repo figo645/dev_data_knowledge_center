@@ -1,7 +1,7 @@
 """Load CAB change-management releases into facts and EAV."""
 import csv,json,os,subprocess,tempfile
 import pandas as pd
-ROOT=os.path.dirname(__file__); PSQL=os.getenv('PSQL_BIN','/opt/homebrew/bin/psql'); DATABASE_URL=os.getenv('DATABASE_URL','postgresql://127.0.0.1:55432/jira_delivery_metrics')
+ROOT=os.path.dirname(__file__); PSQL=os.getenv('PSQL_BIN','/opt/homebrew/bin/psql'); DATABASE_URL=os.getenv('DATABASE_URL','postgresql:///jira_delivery_metrics?host=/tmp&port=5432')
 SOURCE='/Users/xuchenfei/Downloads/CAB变更管理委员会_20260119014121_1768758081257.xlsx'
 def clean(v): return '' if pd.isna(v) else str(v).strip()
 def stamp(v):

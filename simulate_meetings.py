@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pandas as pd
 
-DB = os.getenv('DATABASE_URL', 'postgresql://127.0.0.1:55432/jira_delivery_metrics')
+DB = os.getenv('DATABASE_URL', 'postgresql:///jira_delivery_metrics?host=/tmp&port=5432')
 PSQL = os.getenv('PSQL_BIN', '/opt/homebrew/bin/psql')
 LEDGER = Path('/Users/xuchenfei/Downloads/2026年4-7月会议纪要评审台账.xlsx')
 OUTPUT = Path('/private/tmp/meeting_records.csv')

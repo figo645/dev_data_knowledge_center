@@ -39,7 +39,7 @@ function renderModelConfig(config) {
   else setMessage('model-config-message', '选择活动配置后，后续智能解读会立即使用其模型与服务地址。', '');
   root.replaceChildren(...(config.profiles || []).map((profile) => {
     const card = document.createElement('article'); card.className = `model-profile${profile.active ? ' active' : ''}`;
-    card.innerHTML = `<h3>${esc(profile.name)}</h3><p>${esc(profile.model)}</p><p>${esc(profile.base_url)}</p><span class="profile-status">${profile.active ? '当前活动配置' : profile.has_api_key ? '密钥已配置' : '未配置 API Key'}</span>`;
+    card.innerHTML = `<h3>${esc(profile.name)}</h3><p>${esc(profile.model)}</p><p>${esc(profile.base_url)}</p><span class="profile-status">${profile.active ? '当前活动配置' : profile.local_ollama ? '本地 Ollama' : profile.has_api_key ? '密钥已配置' : '未配置 API Key'}</span>`;
     const actions = document.createElement('div'); actions.className = 'profile-actions';
     const edit = document.createElement('button'); edit.type = 'button'; edit.textContent = '编辑'; edit.disabled = Boolean(config.managed_by_environment); edit.onclick = () => openProfileDialog(profile); actions.append(edit);
     if (!profile.active) { const activate = document.createElement('button'); activate.type = 'button'; activate.textContent = '设为活动'; activate.disabled = Boolean(config.managed_by_environment); activate.onclick = () => updateProfile('activate_profile', profile.id); actions.append(activate); }

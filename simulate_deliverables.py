@@ -11,7 +11,7 @@ import subprocess
 from datetime import date
 from pathlib import Path
 
-DB = os.getenv('DATABASE_URL', 'postgresql://127.0.0.1:55432/jira_delivery_metrics')
+DB = os.getenv('DATABASE_URL', 'postgresql:///jira_delivery_metrics?host=/tmp&port=5432')
 PSQL = os.getenv('PSQL_BIN', '/opt/homebrew/bin/psql')
 UPLOAD_ID = 'simulation_deliverable_timeline_2024_2026'
 OUTPUT = Path('/private/tmp/cmmi_simulated_deliverables.csv')

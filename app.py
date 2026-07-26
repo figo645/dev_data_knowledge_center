@@ -22,7 +22,7 @@ from stella_research import collect_facts as stella_collect_facts, options as st
 
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 15 * 1024 * 1024
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://127.0.0.1:55432/jira_delivery_metrics")
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql:///jira_delivery_metrics?host=/tmp&port=5432")
 PSQL = os.getenv("PSQL_BIN", "/opt/homebrew/bin/psql")
 GRAINS = {"month": "月度", "week": "周度", "quarter": "季度", "year": "年度", "sprint": "Sprint"}
 DIMENSIONS = {"all": "全部", "team": "交付团队", "project": "项目集"}
@@ -600,12 +600,42 @@ def pmo_signal_data():
         (SELECT max(period_start) FROM ops_ticket_eav WHERE time_grain='month' AND dimension_type='resolution_group') AS ops,
         (SELECT max(period_start) FROM devops_ticket_eav WHERE time_grain='month' AND dimension_type='project') AS devops,
         (SELECT max(period_start) FROM cab_release_ticket_eav WHERE time_grain='month' AND dimension_type='submit_team') AS releases
-    ), projects AS (SELECT dimension_value AS name,
+    ), completed_statuses AS (
+      SELECT jsonb_array_elements_text(setting_value) AS status
+      FROM metric_settings WHERE setting_key='completed_statuses'
+    ), project_teams AS (
+      SELECT DISTINCT coalesce(nullif(issue.project,''),'未分配项目集') AS name,
+        coalesce(nullif(issue.delivery_team,''),'未分配交付团队') AS delivery_team
+      FROM jira_issues issue
+      JOIN completed_statuses status ON status.status=issue.status
+      CROSS JOIN periods
+      WHERE date_trunc('month', issue.resolved_at)::date=periods.delivery
+    ), project_meetings AS (
+      SELECT project_teams.name, count(meeting.meeting_id)::numeric AS meeting_count
+      FROM project_teams
+      JOIN meeting_records meeting ON meeting.delivery_team=project_teams.delivery_team
+      CROSS JOIN periods
+      WHERE date_trunc('month', meeting.occurred_at)::date=periods.delivery
+      GROUP BY project_teams.name
+    ), project_deliverables AS (
+      SELECT project_teams.name, count(DISTINCT evidence.id)::numeric AS deliverable_count
+      FROM project_teams
+      JOIN cmmi_deliverable_evidence evidence
+        ON evidence.delivery_team=project_teams.delivery_team OR evidence.project=project_teams.name
+      GROUP BY project_teams.name
+    ), projects AS (SELECT delivery.dimension_value AS name,
       max(metric_value) FILTER (WHERE metric_key='throughput_per_100_story_points') AS throughput,
       max(metric_value) FILTER (WHERE metric_key='defect_rate_per_100_story_points') AS defect_rate,
       max(metric_value) FILTER (WHERE metric_key='delivery_completed_story_points') AS story_points,
-      max(metric_value) FILTER (WHERE metric_key='delivery_completed_count') AS completed_count
-      FROM metric_eav, periods WHERE time_grain='month' AND dimension_type='project' AND period_start=periods.delivery GROUP BY dimension_value
+      max(metric_value) FILTER (WHERE metric_key='delivery_completed_count') AS completed_count,
+      coalesce(max(project_meetings.meeting_count), 0) AS meeting_count,
+      coalesce(max(project_deliverables.deliverable_count), 0) AS deliverable_count
+      FROM metric_eav delivery
+      CROSS JOIN periods
+      LEFT JOIN project_meetings ON project_meetings.name=delivery.dimension_value
+      LEFT JOIN project_deliverables ON project_deliverables.name=delivery.dimension_value
+      WHERE delivery.time_grain='month' AND delivery.dimension_type='project' AND delivery.period_start=periods.delivery
+      GROUP BY delivery.dimension_value
     ), meeting_teams AS (SELECT dimension_value AS name,
       max(metric_value) FILTER (WHERE metric_key='meeting_count') AS meeting_count,
       max(metric_value) FILTER (WHERE metric_key='compliance_rate') AS compliance_rate,
@@ -688,7 +718,7 @@ def pmo_command_data():
     signals = pmo_signal_data()
     projects = signals['projects']
     candidate_count = len(signals['candidates'])
-    return jsonify({'periods':signals['periods'], 'projects':projects[:12], 'meeting_teams':signals['meeting_teams'][:12],
+    return jsonify({'periods':signals['periods'], 'projects':projects[:12],
         'candidate_preview':signals['candidates'][:6], 'summary':{'project_count':len(projects), 'attention_count':candidate_count,
         'risk_count':sum(1 for item in signals['candidates'] if item['severity']=='risk'),
         'meeting_count':sum(_number(item.get('meeting_count')) for item in signals['meeting_teams'])}, 'notice':signals['notice']})
@@ -1006,7 +1036,7 @@ def workforce_data():
     valid_periods = {row['period_start'] for row in periods}
     period = period if period in valid_periods else (periods[-1]['period_start'] if periods else '')
     if not period:
-        return jsonify({'error':'员工模拟数据尚未初始化。'}), 503
+        return jsonify({'error':'人员与账户数据库尚未初始化。'}), 503
     trend = query(f"""SELECT {period_expression} AS period_start, {label_expression} AS period_label,
         count(DISTINCT employee_id) FILTER (WHERE employment_status='active') AS active_people,
         count(DISTINCT employee_id) FILTER (WHERE change_type='hire') AS hires,
@@ -1015,10 +1045,21 @@ def workforce_data():
       FROM workforce_assignments GROUP BY 1,2 ORDER BY 1""")
     current = query(f"""WITH selected AS (
         SELECT * FROM workforce_assignments WHERE {period_expression}={sql_lit(period)} AND employment_status='active'
+      ), delivery_selected AS (
+        SELECT selected.*
+        FROM selected JOIN metric_eav metric ON metric.time_grain={sql_lit(grain)}
+          AND metric.period_start={sql_lit(period)} AND metric.dimension_type='team'
+          AND metric.dimension_value=selected.delivery_team
+          AND metric.metric_key='delivery_completed_story_points' AND metric.metric_value > 0
+      ), named_delivery_selected AS (
+        SELECT * FROM delivery_selected WHERE delivery_team <> '未分配交付团队'
       ) SELECT count(DISTINCT selected.employee_id) AS active_people,
         coalesce(sum(selected.fte),0) AS active_fte,
         count(DISTINCT selected.employee_id) FILTER (WHERE selected.change_type='hire') AS hires,
         count(DISTINCT selected.employee_id) FILTER (WHERE selected.change_type='transfer_in') AS transfers,
+        (SELECT count(DISTINCT employee_id) FROM named_delivery_selected) AS delivery_active_people,
+        (SELECT coalesce(sum(fte),0) FROM named_delivery_selected) AS delivery_active_fte,
+        (SELECT count(DISTINCT employee_id) FROM delivery_selected WHERE delivery_team='未分配交付团队') AS unassigned_delivery_people,
         (SELECT count(*) FROM workforce_accounts account WHERE account.account_status='active' AND account.created_at <= ({sql_lit(period)}::date + interval '{'3 months' if grain == 'quarter' else '1 month'}')::date AND (account.deactivated_at IS NULL OR account.deactivated_at > {sql_lit(period)}::date)) AS active_accounts,
         (SELECT count(*) FROM workforce_accounts WHERE account_status='pending_review') AS accounts_pending_review
       FROM selected""")[0]
@@ -1042,6 +1083,7 @@ def workforce_data():
       FROM selected
       LEFT JOIN workforce_accounts account ON account.employee_id=selected.employee_id
       INNER JOIN delivery_metrics ON delivery_metrics.team=selected.delivery_team AND delivery_metrics.story_points > 0
+      WHERE selected.delivery_team NOT IN ('组织支持（未纳入交付容量）', '未分配交付团队')
       GROUP BY selected.delivery_team ORDER BY people_count DESC, team""")
     people = query(f"""WITH selected AS (
         SELECT * FROM workforce_assignments WHERE {period_expression}={sql_lit(period)}
@@ -1054,7 +1096,7 @@ def workforce_data():
       ORDER BY selected.employment_status, selected.delivery_team, person.employee_id LIMIT 120""")
     return jsonify({'grain':grain, 'period':period, 'periods':periods, 'trend':trend, 'summary':current,
                     'teams':teams, 'people':people,
-                    'data_notice':'模拟身份与账户基于账户治理字段结构生成；在岗团队、人员规模与异动由同周期实际完成故事点、吞吐量和缺陷率联合推演。'})
+                    'data_notice':'组织规模来自真实用户列表；团队容量仅统计当期有完成故事点且 Jira 已填写交付团队的记录。Jira 未填写交付团队的故事点对应人员单列为待归属容量，不强行映射到团队。'})
 
 
 @app.get('/api/workforce/template')
@@ -1453,6 +1495,116 @@ def stella_research_options():
     """Enumerations for the research scope selector; no free-form identifiers."""
     return jsonify(stella_options(query))
 
+STELLA_MEMORY_LOCK = threading.Lock()
+STELLA_MEMORY_READY = False
+STELLA_CONVERSATION_ID_RE = re.compile(r'^[a-zA-Z0-9_-]{16,80}$')
+
+def ensure_stella_memory_storage():
+    """Apply the small additive migration for persisted Stella conversations."""
+    global STELLA_MEMORY_READY
+    if STELLA_MEMORY_READY:
+        return
+    with STELLA_MEMORY_LOCK:
+        if STELLA_MEMORY_READY:
+            return
+        query("""CREATE TABLE IF NOT EXISTS stella_research_conversations (
+          conversation_id text PRIMARY KEY, client_id text NOT NULL,
+          title text NOT NULL DEFAULT '新对话', created_at timestamptz NOT NULL DEFAULT now(),
+          updated_at timestamptz NOT NULL DEFAULT now())""")
+        query("""CREATE INDEX IF NOT EXISTS stella_research_conversations_client_idx
+          ON stella_research_conversations (client_id, updated_at DESC)""")
+        query("""CREATE TABLE IF NOT EXISTS stella_research_messages (
+          id bigserial PRIMARY KEY,
+          conversation_id text NOT NULL REFERENCES stella_research_conversations(conversation_id) ON DELETE CASCADE,
+          role text NOT NULL CHECK (role IN ('user', 'assistant')), content text NOT NULL,
+          metadata jsonb NOT NULL DEFAULT '{}'::jsonb, created_at timestamptz NOT NULL DEFAULT now())""")
+        query("""CREATE INDEX IF NOT EXISTS stella_research_messages_conversation_idx
+          ON stella_research_messages (conversation_id, id)""")
+        STELLA_MEMORY_READY = True
+
+def stella_client_id(payload):
+    client_id = str((payload or {}).get('client_id') or '').strip()
+    if not STELLA_CONVERSATION_ID_RE.fullmatch(client_id):
+        raise ValueError('无效的星图智研工作区标识。请刷新页面后重试。')
+    return client_id
+
+def stella_owned_conversation(conversation_id, client_id):
+    if not STELLA_CONVERSATION_ID_RE.fullmatch(str(conversation_id or '')):
+        return None
+    rows = query(f"""SELECT conversation_id,title,created_at,updated_at FROM stella_research_conversations
+      WHERE conversation_id={sql_lit(conversation_id)} AND client_id={sql_lit(client_id)}""")
+    return rows[0] if rows else None
+
+def stella_conversation_history(conversation_id, limit=8):
+    rows = query(f"""SELECT role,content FROM stella_research_messages
+      WHERE conversation_id={sql_lit(conversation_id)} ORDER BY id DESC LIMIT {int(limit)}""")
+    return [{'role':row['role'], 'content':row['content']} for row in reversed(rows)]
+
+def stella_store_message(conversation_id, role, content, metadata=None):
+    text = str(content or '').strip()
+    if role not in {'user', 'assistant'} or not text:
+        return
+    query(f"""INSERT INTO stella_research_messages (conversation_id,role,content,metadata)
+      VALUES ({sql_lit(conversation_id)},{sql_lit(role)},{sql_lit(text[:12000])},{sql_lit(json.dumps(metadata or {}, ensure_ascii=False))}::jsonb)""")
+    title_update = ''
+    if role == 'user':
+        title_update = f", title=CASE WHEN title='新对话' THEN {sql_lit(stella_question_title(text)[:72])} ELSE title END"
+    query(f"UPDATE stella_research_conversations SET updated_at=now(){title_update} WHERE conversation_id={sql_lit(conversation_id)}")
+
+@app.get('/api/stella-research/conversations')
+def stella_research_conversations():
+    try:
+        client_id = stella_client_id(request.args)
+        ensure_stella_memory_storage()
+        rows = query(f"""SELECT c.conversation_id,c.title,c.created_at,c.updated_at,
+          coalesce((SELECT m.content FROM stella_research_messages m WHERE m.conversation_id=c.conversation_id
+                    AND m.role='user' ORDER BY m.id DESC LIMIT 1), '') AS preview,
+          (SELECT count(*) FROM stella_research_messages m WHERE m.conversation_id=c.conversation_id) AS message_count
+          FROM stella_research_conversations c WHERE c.client_id={sql_lit(client_id)}
+          ORDER BY c.updated_at DESC LIMIT 80""")
+        return jsonify({'conversations':rows})
+    except (ValueError, subprocess.CalledProcessError) as error:
+        return jsonify({'error':str(error)[:240]}), 400
+
+@app.post('/api/stella-research/conversations')
+def create_stella_research_conversation():
+    payload = request.get_json(silent=True) or {}
+    try:
+        client_id = stella_client_id(payload)
+        ensure_stella_memory_storage()
+        conversation_id = 'stella_' + uuid.uuid4().hex
+        query(f"""INSERT INTO stella_research_conversations (conversation_id,client_id,title)
+          VALUES ({sql_lit(conversation_id)},{sql_lit(client_id)},'新对话')""")
+        return jsonify({'conversation':{'conversation_id':conversation_id, 'title':'新对话', 'messages':[]}}), 201
+    except (ValueError, subprocess.CalledProcessError) as error:
+        return jsonify({'error':str(error)[:240]}), 400
+
+@app.get('/api/stella-research/conversations/<conversation_id>')
+def stella_research_conversation_detail(conversation_id):
+    try:
+        client_id = stella_client_id(request.args)
+        ensure_stella_memory_storage()
+        conversation = stella_owned_conversation(conversation_id, client_id)
+        if not conversation:
+            return jsonify({'error':'会话不存在或不属于当前工作区。'}), 404
+        messages = query(f"""SELECT role,content,metadata,created_at FROM stella_research_messages
+          WHERE conversation_id={sql_lit(conversation_id)} ORDER BY id""")
+        return jsonify({'conversation':{**conversation, 'messages':messages}})
+    except (ValueError, subprocess.CalledProcessError) as error:
+        return jsonify({'error':str(error)[:240]}), 400
+
+@app.delete('/api/stella-research/conversations/<conversation_id>')
+def delete_stella_research_conversation(conversation_id):
+    try:
+        client_id = stella_client_id(request.args)
+        ensure_stella_memory_storage()
+        if not stella_owned_conversation(conversation_id, client_id):
+            return jsonify({'error':'会话不存在或不属于当前工作区。'}), 404
+        query(f"DELETE FROM stella_research_conversations WHERE conversation_id={sql_lit(conversation_id)} AND client_id={sql_lit(client_id)}")
+        return jsonify({'status':'deleted'})
+    except (ValueError, subprocess.CalledProcessError) as error:
+        return jsonify({'error':str(error)[:240]}), 400
+
 def stella_research_request(payload):
     question = str(payload.get('question') or '').strip()
     if not question:
@@ -1464,7 +1616,7 @@ def stella_research_request(payload):
     routes, trace, facts = stella_collect_facts(query, sql_lit, question, scope, requested_topics, pmo_signal_data)
     history = payload.get('history') if isinstance(payload.get('history'), list) else []
     bounded_history = []
-    for item in history[-6:]:
+    for item in history[-8:]:
         if not isinstance(item, dict):
             continue
         role = str(item.get('role') or '')
@@ -1483,13 +1635,24 @@ def stella_research_request(payload):
 @app.post('/api/stella-research/query/stream')
 def stella_research_query_stream():
     payload = request.get_json(silent=True) or {}
+    conversation_id = str(payload.get('conversation_id') or '').strip()
+    client_id = ''
     try:
+        if conversation_id:
+            client_id = stella_client_id(payload)
+            ensure_stella_memory_storage()
+            if not stella_owned_conversation(conversation_id, client_id):
+                return jsonify({'error':'会话不存在或不属于当前工作区。'}), 404
+            payload = {**payload, 'history':stella_conversation_history(conversation_id)}
         context = stella_research_request(payload)
+        if conversation_id:
+            stella_store_message(conversation_id, 'user', context['question'])
     except (ValueError, subprocess.CalledProcessError) as error:
         return jsonify({'error':str(error)[:240]}), 400
 
     def event_stream():
         # This is an auditable progress trace, not a model chain-of-thought.
+        completed = None
         yield f"event: routed\ndata: {json.dumps({'routes':context['intent_routes'], 'labels':context['route_trace'], 'scope':context['scope'], 'rejected':context['scope'].get('rejected', {})}, ensure_ascii=False)}\n\n"
         yield f"event: progress\ndata: {json.dumps({'phase':'fact_collection', 'status':'completed', 'message':'已完成受控事实采集与范围校验。'}, ensure_ascii=False)}\n\n"
         yield f"event: progress\ndata: {json.dumps({'phase':'benchmark', 'status':'active', 'message':'正在建立可用周期与同范围基准。'}, ensure_ascii=False)}\n\n"
@@ -1500,8 +1663,17 @@ def stella_research_query_stream():
                 yield f"event: progress\ndata: {json.dumps({'phase':'model_synthesis', 'status':'active', 'message':'正在基于受控事实生成解读。'}, ensure_ascii=False)}\n\n"
             if item['event'] == 'complete':
                 data = {**data, 'facts':context['facts'], 'routes':context['intent_routes'], 'labels':context['route_trace'], 'scope':context['scope']}
+                completed = data
                 yield f"event: progress\ndata: {json.dumps({'phase':'model_synthesis', 'status':'completed', 'message':'已完成事实综合与边界校验。'}, ensure_ascii=False)}\n\n"
             yield f"event: {item['event']}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+        if conversation_id and completed and completed.get('analysis'):
+            try:
+                stella_store_message(conversation_id, 'assistant', completed['analysis'], {
+                    'request_id':completed.get('request_id', ''), 'status':completed.get('status', ''),
+                    'labels':context['route_trace'], 'scope':context['scope'],
+                })
+            except Exception:
+                app.logger.exception('stella conversation response persistence failed')
 
     return Response(stream_with_context(event_stream()), mimetype='text/event-stream', headers={'Cache-Control':'no-cache', 'X-Accel-Buffering':'no'})
 
@@ -1584,7 +1756,12 @@ def sa_ranking_data():
             summary = by_architect.setdefault(architect, {'team_count': 0, 'meeting_count': 0, 'cmmi_values': []})
             summary['team_count'] = max(summary['team_count'], int(item.get('team_count') or 0))
             summary['meeting_count'] += float(item.get('meeting_count') or 0)
-            if item.get('cmmi_observation') is not None: summary['cmmi_values'].append(float(item['cmmi_observation']))
+            try:
+                cmmi_observation = float(item.get('cmmi_observation'))
+            except (TypeError, ValueError):
+                cmmi_observation = None
+            if cmmi_observation is not None:
+                summary['cmmi_values'].append(cmmi_observation)
         if team and architect and team not in by_team: by_team[team] = architect
         if team and architect:
             metrics = team_metrics.get(team, {})
@@ -1647,7 +1824,8 @@ def meeting_data():
     types = query(f"""SELECT meeting_type, count(*) AS meeting_count, round(sum(duration_minutes)::numeric/60,2) AS meeting_hours
       FROM meeting_records WHERE date_trunc({sql_lit(date_trunc)}, occurred_at)::date={sql_lit(period)}
       GROUP BY meeting_type ORDER BY meeting_count DESC, meeting_type""")
-    return jsonify({'grain':grain,'dimension':dimension,'period':period,'periods':periods,'trend':trend,'summary':summary,'entities':entities,'types':types,'simulation':True})
+    return jsonify({'grain':grain,'dimension':dimension,'period':period,'periods':periods,'trend':trend,'summary':summary,'entities':entities,'types':types,
+                    'simulation':False,'data_source':'meeting_records 与 meeting_metric_eav（已导入会议 CMMI 评估台账）'})
 
 def cmmi_target_gap_map(process_domains, target_level, summary, evidence, efficiency, meeting_types):
     """Map available, auditable evidence to the organization-selected target requirements.
@@ -1711,13 +1889,36 @@ def meeting_cmmi_context(grain, dimension, period):
       max(metric_value) FILTER (WHERE metric_key='compliance_rate') AS compliance_rate
       FROM meeting_metric_eav WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)} AND dimension_type='all'""")
     summary = summary_rows[0] if summary_rows else {}
-    entities = query(f"""SELECT dimension_value AS name,
-      max(metric_value) FILTER (WHERE metric_key='meeting_count') AS meeting_count,
-      max(metric_value) FILTER (WHERE metric_key='avg_quality_score') AS quality,
-      max(metric_value) FILTER (WHERE metric_key='avg_cmmi_score') AS cmmi,
-      max(metric_value) FILTER (WHERE metric_key='compliance_rate') AS compliance_rate
-      FROM meeting_metric_eav WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)} AND dimension_type={sql_lit(entity_dimension)}
-      GROUP BY dimension_value ORDER BY quality DESC, dimension_value LIMIT 12""")
+    is_organization = dimension == 'organization'
+    if is_organization:
+        entities = query(f"""WITH delivery_teams AS (
+            SELECT dimension_value AS name
+            FROM metric_eav
+            WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)}
+              AND dimension_type='team' AND dimension_value <> '未分配交付团队'
+            GROUP BY dimension_value
+            HAVING coalesce(max(metric_value) FILTER (WHERE metric_key='delivery_completed_story_points'), 0) > 0
+          ), meeting_observations AS (
+            SELECT dimension_value AS name,
+              max(metric_value) FILTER (WHERE metric_key='meeting_count') AS meeting_count,
+              max(metric_value) FILTER (WHERE metric_key='avg_quality_score') AS quality,
+              max(metric_value) FILTER (WHERE metric_key='avg_cmmi_score') AS cmmi,
+              max(metric_value) FILTER (WHERE metric_key='compliance_rate') AS compliance_rate
+            FROM meeting_metric_eav
+            WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)} AND dimension_type='team'
+            GROUP BY dimension_value
+          ) SELECT delivery_teams.name, coalesce(meeting_observations.meeting_count, 0) AS meeting_count,
+              meeting_observations.quality, meeting_observations.cmmi, meeting_observations.compliance_rate
+            FROM delivery_teams LEFT JOIN meeting_observations ON meeting_observations.name=delivery_teams.name
+            ORDER BY meeting_observations.meeting_count DESC NULLS LAST, delivery_teams.name""")
+    else:
+        entities = query(f"""SELECT dimension_value AS name,
+          max(metric_value) FILTER (WHERE metric_key='meeting_count') AS meeting_count,
+          max(metric_value) FILTER (WHERE metric_key='avg_quality_score') AS quality,
+          max(metric_value) FILTER (WHERE metric_key='avg_cmmi_score') AS cmmi,
+          max(metric_value) FILTER (WHERE metric_key='compliance_rate') AS compliance_rate
+          FROM meeting_metric_eav WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)} AND dimension_type={sql_lit(entity_dimension)}
+          GROUP BY dimension_value ORDER BY quality DESC, dimension_value""")
     types = query(f"""SELECT meeting_type, count(*) AS meeting_count, round(sum(duration_minutes)::numeric/60,2) AS meeting_hours
       FROM meeting_records WHERE date_trunc({sql_lit({'month':'month','quarter':'quarter','year':'year'}[grain])}, occurred_at)::date={sql_lit(period)}
       GROUP BY meeting_type ORDER BY meeting_count DESC, meeting_type""")
@@ -1765,7 +1966,6 @@ def meeting_cmmi_context(grain, dimension, period):
         max(metric_value) FILTER (WHERE metric_key='efficiency_rank') AS efficiency_rank
       FROM sa_metric_eav WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)} AND entity_type='architect'
       GROUP BY entity_name ORDER BY efficiency_rank NULLS LAST, entity_name LIMIT 30""")
-    is_organization = dimension == 'organization'
     evidence = {
         'communication_evidence_available': int(communication_summary.get('evidence_count') or 0) > 0,
         'deliverable_evidence_available': int(deliverable_summary.get('evidence_count') or 0) > 0,
@@ -1814,7 +2014,7 @@ def meeting_cmmi_context(grain, dimension, period):
                                           if int(deliverable_summary.get('current_real_baseline_count') or 0) > 0 else ''),
             'knowledge_context':knowledge_context,
             'data_notice':('组织级评估将会议综合态势与组织级产出物证据并列纳入初筛。' if is_organization else
-                           '团队级评估仅基于会议治理过程数据；产出物证据不用于团队成熟度评分。') + ' 会议数据为模拟评审台账数据，仅用于流程治理假设评估。'}
+                           '团队级评估仅基于会议治理过程数据；产出物证据不用于团队成熟度评分。') + ' 会议数据来自已导入会议 CMMI 评审台账，仅用于过程协同证据观察。'}
 
 def team_cmmi_detail(grain, period, team):
     """Return a deterministic, team-scoped evidence view without triggering an LLM call."""
@@ -1966,8 +2166,8 @@ def enqueue_cmmi_job(grain, dimension, period, batch_id=None):
     return job_id
 
 def enqueue_cmmi_batch(grain, dimension):
-    periods = query(f"SELECT DISTINCT period_start FROM meeting_metric_eav WHERE time_grain={sql_lit(grain)} AND dimension_type='all' ORDER BY period_start")
-    if not periods: raise ValueError('当前时间粒度没有可评价的会议周期。')
+    periods = query(f"SELECT DISTINCT period_start FROM metric_eav WHERE time_grain={sql_lit(grain)} AND dimension_type='all' ORDER BY period_start")
+    if not periods: raise ValueError('当前时间粒度没有可评价的交付效能周期。')
     batch_id = 'cmmi_batch_' + uuid.uuid4().hex
     jobs = [('cmmi_' + uuid.uuid4().hex, row['period_start']) for row in periods]
     job_values = ','.join(
@@ -1999,6 +2199,16 @@ def meeting_cmmi_assessment():
         try: rows[0]['source_metrics'] = json.loads(rows[0]['source_metrics'])
         except ValueError: rows[0]['source_metrics'] = {}
     return jsonify({'snapshot': rows[0] if rows else None})
+
+@app.get('/api/cmmi/periods')
+def cmmi_assessment_periods():
+    """CMMI review follows the delivery-efficiency timeline, not meeting availability alone."""
+    grain = request.args.get('grain', 'month')
+    if grain not in {'year', 'quarter', 'month'}:
+        return jsonify({'error': '请提供月度、季度或年度时间粒度。'}), 400
+    periods = query(f"""SELECT DISTINCT period_start, period_label FROM metric_eav
+      WHERE time_grain={sql_lit(grain)} AND dimension_type='all' ORDER BY period_start""")
+    return jsonify({'grain': grain, 'periods': periods})
 
 @app.get('/api/meetings/cmmi-assessment/context')
 def meeting_cmmi_assessment_context():

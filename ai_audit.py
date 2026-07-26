@@ -1,6 +1,6 @@
 import json, os, subprocess, time, uuid
 
-DB=os.getenv('DATABASE_URL','postgresql://127.0.0.1:55432/jira_delivery_metrics'); PSQL=os.getenv('PSQL_BIN','/opt/homebrew/bin/psql')
+DB=os.getenv('DATABASE_URL','postgresql:///jira_delivery_metrics?host=/tmp&port=5432'); PSQL=os.getenv('PSQL_BIN','/opt/homebrew/bin/psql')
 def _lit(v): return "'"+str(v).replace("'","''")+"'"
 def estimate(text): return max(1,(len(str(text or ''))+3)//4) if text else 0
 def log_usage(feature, provider, model, prompt, output, elapsed, status, entry='chart_analysis', request_id=None):

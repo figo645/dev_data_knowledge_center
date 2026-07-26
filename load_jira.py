@@ -10,7 +10,7 @@ from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
 
-DB_URL = os.environ.get("DATABASE_URL", "postgresql://127.0.0.1:55432/jira_delivery_metrics")
+DB_URL = os.environ.get("DATABASE_URL", "postgresql:///jira_delivery_metrics?host=/tmp&port=5432")
 SOURCE_DIR = Path("/Users/xuchenfei/Documents/咨询/百度云同步盘/#网盘同步资料/聚科联诚Service Offering/2026沃尔沃重要文件")
 SOURCES = {
     "jira_stories": SOURCE_DIR / "Jira 2026-04-30T09_06_17+0800 故事 242526.xls",

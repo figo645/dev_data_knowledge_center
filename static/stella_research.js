@@ -1,12 +1,26 @@
 (() => {
   const byId = (id) => document.getElementById(id);
-  const state = { history: [], busy: false };
   const messages = byId('research-messages');
   const question = byId('research-question');
-  const sessionKey = 'stella-research-history-v2';
+  const state = { history: [], busy: false, conversationId: '', clientId: '', conversations: [] };
+  const clientKey = 'stella-research-client-v1';
   const escape = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
   const status = (value) => { byId('research-status').textContent = value; };
-  const saveHistory = () => localStorage.setItem(sessionKey, JSON.stringify(state.history.slice(-12)));
+  const conversationStatus = (value) => { byId('conversation-status').textContent = value; };
+  const requestUrl = (path) => `${path}${path.includes('?') ? '&' : '?'}client_id=${encodeURIComponent(state.clientId)}`;
+  const makeClientId = () => {
+    const existing = localStorage.getItem(clientKey);
+    if (existing && /^[a-zA-Z0-9_-]{16,80}$/.test(existing)) return existing;
+    const value = `workspace_${crypto?.randomUUID?.().replaceAll('-', '') || `${Date.now()}${Math.random().toString(16).slice(2)}`}`;
+    localStorage.setItem(clientKey, value);
+    return value;
+  };
+  const dateLabel = (value) => {
+    const date = value ? new Date(value) : null;
+    return date && !Number.isNaN(date.valueOf()) ? date.toLocaleDateString('zh-CN', { month:'numeric', day:'numeric' }) : '';
+  };
+  const welcome = () => '<article class="welcome"><h2>今天想研究什么？</h2><p>我会将问题路由到受控的组织事实数据，再给出可验证的分析。</p><div class="suggestions" aria-label="建议提问"><button type="button" data-prompt="本月哪些团队的交付效率和质量需要优先关注？">团队效能</button><button type="button" data-prompt="比较本月各团队的吞吐量和缺陷率，并说明需要验证的原因。">横向比较</button><button type="button" data-prompt="架构师负责团队的综合效率排名有什么变化？">SA 效能</button><button type="button" data-prompt="本月 DevOps、发布和运维工单有哪些治理信号？">运行治理</button></div></article>';
+  const bindSuggestions = () => messages.querySelectorAll('[data-prompt]').forEach((button) => button.addEventListener('click', () => { question.value = button.dataset.prompt; question.focus(); }));
   const addMessage = (role, content, streaming = false) => {
     const article = document.createElement('article');
     article.className = `message ${role}${streaming ? ' streaming' : ''}`;
@@ -41,15 +55,67 @@
     });
     actions.append(trace, save); article.append(actions);
   };
+  const renderList = () => {
+    const list = byId('conversation-list'); list.replaceChildren();
+    if (!state.conversations.length) { list.innerHTML = '<p class="conversation-empty">还没有历史问答。</p>'; return; }
+    state.conversations.forEach((conversation) => {
+      const button = document.createElement('button'); button.type = 'button'; button.className = 'conversation-item';
+      if (conversation.conversation_id === state.conversationId) button.classList.add('active');
+      button.innerHTML = `<strong>${escape(conversation.title || '新对话')}</strong><span>${escape(conversation.preview || '等待你的第一个问题')}</span><time>${escape(dateLabel(conversation.updated_at))}</time>`;
+      button.addEventListener('click', () => loadConversation(conversation.conversation_id)); list.append(button);
+    });
+  };
+  async function refreshConversations() {
+    conversationStatus('正在读取历史问答…');
+    try {
+      const response = await fetch(requestUrl('/api/stella-research/conversations')); const result = await response.json();
+      if (!response.ok) throw new Error(result.error || '无法读取历史问答');
+      state.conversations = result.conversations || []; renderList(); conversationStatus('');
+      if (!state.conversationId && state.conversations[0]) loadConversation(state.conversations[0].conversation_id);
+    } catch (error) { conversationStatus(error.message); }
+  }
+  function renderMessages(items) {
+    messages.replaceChildren();
+    if (!items.length) { messages.innerHTML = welcome(); bindSuggestions(); return; }
+    items.forEach((item) => {
+      const article = addMessage(item.role, item.content);
+      if (item.role === 'assistant') {
+        let metadata = {}; try { metadata = typeof item.metadata === 'string' ? JSON.parse(item.metadata) : (item.metadata || {}); } catch (_) {}
+        const previous = items.slice(0, items.indexOf(item)).reverse().find((entry) => entry.role === 'user');
+        addEvidence(article, { question:previous?.content || '星图智研研究', analysis:item.content, requestId:metadata.request_id || '', labels:metadata.labels || [], scope:metadata.scope || {} });
+      }
+    });
+  }
+  async function loadConversation(conversationId) {
+    if (state.busy || conversationId === state.conversationId) return;
+    conversationStatus('正在加载会话…');
+    try {
+      const response = await fetch(requestUrl(`/api/stella-research/conversations/${encodeURIComponent(conversationId)}`)); const result = await response.json();
+      if (!response.ok) throw new Error(result.error || '无法加载会话');
+      const conversation = result.conversation; state.conversationId = conversation.conversation_id; state.history = conversation.messages || [];
+      byId('research-title').textContent = conversation.title || '直接提问，持续追问'; renderMessages(state.history); renderList(); conversationStatus('');
+    } catch (error) { conversationStatus(error.message); }
+  }
+  async function newConversation() {
+    if (state.busy) return;
+    conversationStatus('正在新建对话…');
+    try {
+      const response = await fetch('/api/stella-research/conversations', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ client_id:state.clientId }) }); const result = await response.json();
+      if (!response.ok) throw new Error(result.error || '无法新建对话');
+      state.conversationId = result.conversation.conversation_id; state.history = []; byId('research-title').textContent = '直接提问，持续追问'; renderMessages([]); await refreshConversations(); conversationStatus(''); question.focus();
+    } catch (error) { conversationStatus(error.message); }
+  }
+  async function ensureConversation() { if (!state.conversationId) await newConversation(); return state.conversationId; }
   async function submit(event) {
     event?.preventDefault(); const text = question.value.trim(); if (!text || state.busy) return;
+    try { await ensureConversation(); } catch (_) { return; }
     state.busy = true; byId('research-submit').disabled = true;
     if (messages.querySelector('.welcome')) messages.replaceChildren();
     addMessage('user', text); question.value = '';
     const output = addMessage('assistant', '正在整理受控事实…', true); const body = output.querySelector('.message-body'); const reasoning = addReasoning(output);
     state.history.push({ role:'user', content:text }); let answer = ''; let complete = {};
     try {
-      const response = await fetch('/api/stella-research/query/stream', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ question:text, history:state.history.slice(-7) }) });
+      const response = await fetch('/api/stella-research/query/stream', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ question:text, conversation_id:state.conversationId, client_id:state.clientId }) });
       if (!response.ok) { const result = await response.json(); throw new Error(result.error || '研究请求失败'); }
       const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = ''; status('正在分析…');
       while (true) {
@@ -67,15 +133,12 @@
       }
       if (!answer) throw new Error('模型没有返回可展示内容');
       output.classList.remove('streaming'); const assistant = { role:'assistant', content:answer, question:text, requestId:complete.request_id || '', labels:complete.labels || [], scope:complete.scope || {} };
-      state.history.push(assistant); saveHistory(); addEvidence(output, { ...assistant, analysis:answer }); status(complete.status === 'fallback' ? (complete.warning || '已显示事实提示') : '');
-    } catch (error) { output.classList.remove('streaming'); body.textContent = `研究未完成：${error.message}`; status('请稍后重试。'); }
+      state.history.push(assistant); addEvidence(output, { ...assistant, analysis:answer }); status(complete.status === 'fallback' ? (complete.warning || '已显示事实提示') : ''); await refreshConversations();
+    } catch (error) { output.classList.remove('streaming'); body.textContent = `研究未完成：${error.message}`; status('请稍后重试。'); await refreshConversations(); }
     finally { state.busy = false; byId('research-submit').disabled = false; question.focus(); }
   }
-  const welcome = () => '<article class="welcome"><h2>今天想研究什么？</h2><p>我会将问题路由到受控的组织事实数据，再给出可验证的分析。</p><div class="suggestions" aria-label="建议提问"><button type="button" data-prompt="本月哪些团队的交付效率和质量需要优先关注？">团队效能</button><button type="button" data-prompt="比较本月各团队的吞吐量和缺陷率，并说明需要验证的原因。">横向比较</button><button type="button" data-prompt="架构师负责团队的综合效率排名有什么变化？">SA 效能</button><button type="button" data-prompt="本月 DevOps、发布和运维工单有哪些治理信号？">运行治理</button></div></article>';
-  const bindSuggestions = () => messages.querySelectorAll('[data-prompt]').forEach((button) => button.addEventListener('click', () => { question.value = button.dataset.prompt; question.focus(); }));
-  const restore = () => { try { const old = JSON.parse(localStorage.getItem(sessionKey) || '[]'); if (!Array.isArray(old) || !old.length) return; messages.replaceChildren(); old.forEach((item) => { const article = addMessage(item.role, item.content); if (item.role === 'assistant' && item.question) addEvidence(article, { ...item, analysis:item.content }); }); state.history = old.slice(-12); } catch (_) {} };
   byId('research-form').addEventListener('submit', submit);
   question.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); submit(); } });
-  byId('clear-research').addEventListener('click', () => { state.history = []; localStorage.removeItem(sessionKey); messages.innerHTML = welcome(); bindSuggestions(); status(''); question.focus(); });
-  bindSuggestions(); restore();
+  byId('new-research').addEventListener('click', newConversation);
+  state.clientId = makeClientId(); renderMessages([]); refreshConversations();
 })();

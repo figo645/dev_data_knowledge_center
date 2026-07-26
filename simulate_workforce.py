@@ -12,7 +12,7 @@ import os
 import subprocess
 from datetime import date
 
-DATABASE_URL = os.getenv('DATABASE_URL', 'postgresql://127.0.0.1:55432/jira_delivery_metrics')
+DATABASE_URL = os.getenv('DATABASE_URL', 'postgresql:///jira_delivery_metrics?host=/tmp&port=5432')
 PSQL = os.getenv('PSQL_BIN', '/opt/homebrew/bin/psql')
 TARGET_POINTS_PER_PERSON = 12
 MIN_TEAM_SIZE = 2

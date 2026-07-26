@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pandas as pd
 
-DB = os.getenv('DATABASE_URL', 'postgresql://127.0.0.1:55432/jira_delivery_metrics')
+DB = os.getenv('DATABASE_URL', 'postgresql:///jira_delivery_metrics?host=/tmp&port=5432')
 PSQL = os.getenv('PSQL_BIN', '/opt/homebrew/bin/psql')
 MEETING_LEDGER = Path('/Users/xuchenfei/Downloads/2026年4-7月会议CMMI3.0评估台账（最终版）.xlsx')
 KNOWLEDGE_LEDGER = Path('/Users/xuchenfei/Downloads/沃尔沃数字化研发知识库治理台账.xlsx')

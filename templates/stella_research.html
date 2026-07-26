@@ -6,16 +6,22 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}"><link rel="stylesheet" href="{{ url_for('static', filename='stella_research.css') }}"><link rel="stylesheet" href="{{ url_for('static', filename='theme.css') }}">
 </head>
 <body data-default-theme="light">
-<div class="app-shell"><aside class="sidebar" aria-label="主导航"><a class="brand" href="/"><strong class="brand-primary">星图</strong><span class="brand-secondary">Stella <i class="brand-mark" aria-hidden="true">*</i></span></a><nav><a class="nav-item active" href="/stella-research" aria-current="page">星图智研</a><a class="nav-item" href="/knowledge-graph">知识图谱</a><a class="nav-item" href="/ai-admin?panel=workflows">智能体工作流</a></nav></aside>
-<div class="app-content"><header><div><p class="eyebrow">KNOWLEDGE &amp; AGENTS</p><h1>星图智研</h1></div><div class="header-actions"><div class="theme-switch" role="group" aria-label="界面主题"><button type="button" data-theme-choice="light">白色</button><button type="button" data-theme-choice="dark">黑暗</button></div><a class="admin-link" href="/ai-admin?panel=models">Stella</a></div></header>
-<main class="research-layout">
-  <section class="research-chat" aria-label="星图智研对话">
-    <div class="chat-head"><div><p class="section-kicker">CONVERSATIONAL RESEARCH</p><h2>直接提问，持续追问</h2></div><button id="clear-research" type="button" class="secondary">新建对话</button></div>
-    <div id="research-messages" class="research-messages" aria-live="polite">
-      <article class="welcome"><h2>今天想研究什么？</h2><p>我会将问题路由到受控的组织事实数据，再给出可验证的分析。</p><div class="suggestions" aria-label="建议提问"><button type="button" data-prompt="本月哪些团队的交付效率和质量需要优先关注？">团队效能</button><button type="button" data-prompt="比较本月各团队的吞吐量和缺陷率，并说明需要验证的原因。">横向比较</button><button type="button" data-prompt="架构师负责团队的综合效率排名有什么变化？">SA 效能</button><button type="button" data-prompt="本月 DevOps、发布和运维工单有哪些治理信号？">运行治理</button></div></article>
-    </div>
-    <form id="research-form" class="research-composer"><label class="sr-only" for="research-question">向星图智研提问</label><textarea id="research-question" rows="2" maxlength="1200" placeholder="向星图智研提问"></textarea><div class="composer-actions"><span id="research-status" aria-live="polite"></span><button id="research-submit" type="submit" title="发送" aria-label="发送">↑</button></div></form>
-  </section>
-</main></div></div>
+<div class="stella-shell">
+  <aside class="conversation-sidebar" aria-label="历史问答">
+    <a class="stella-brand" href="/"><strong>星图</strong><span>Stella</span></a>
+    <button id="new-research" type="button" class="new-conversation">+ 新建对话</button>
+    <div class="conversation-sidebar-head"><p class="section-kicker">HISTORY</p><h2>历史问答</h2></div>
+    <p id="conversation-status" class="conversation-status" aria-live="polite"></p>
+    <div id="conversation-list" class="conversation-list" aria-label="历史对话列表"></div>
+    <nav class="stella-utilities" aria-label="星图智研工具"><a href="/knowledge-graph">知识图谱</a><a href="/ai-admin?panel=workflows">智能体工作流</a><a href="/ai-admin?panel=models">模型配置</a></nav>
+  </aside>
+  <div class="stella-main"><header class="stella-topbar"><div><p class="eyebrow">KNOWLEDGE &amp; AGENTS</p><h1>星图智研</h1></div><div class="header-actions"><div class="theme-switch" role="group" aria-label="界面主题"><button type="button" data-theme-choice="light">白色</button><button type="button" data-theme-choice="dark">黑暗</button></div></div></header>
+    <main class="research-layout"><section class="research-chat" aria-label="星图智研对话">
+      <div class="chat-head"><div><p class="section-kicker">CONVERSATIONAL RESEARCH</p><h2 id="research-title">直接提问，持续追问</h2></div><span class="memory-notice">本会话会记住已确认的上下文</span></div>
+      <div id="research-messages" class="research-messages" aria-live="polite"><article class="welcome"><h2>今天想研究什么？</h2><p>我会将问题路由到受控的组织事实数据，再给出可验证的分析。</p><div class="suggestions" aria-label="建议提问"><button type="button" data-prompt="本月哪些团队的交付效率和质量需要优先关注？">团队效能</button><button type="button" data-prompt="比较本月各团队的吞吐量和缺陷率，并说明需要验证的原因。">横向比较</button><button type="button" data-prompt="架构师负责团队的综合效率排名有什么变化？">SA 效能</button><button type="button" data-prompt="本月 DevOps、发布和运维工单有哪些治理信号？">运行治理</button></div></article></div>
+      <form id="research-form" class="research-composer"><label class="sr-only" for="research-question">向星图智研提问</label><textarea id="research-question" rows="2" maxlength="1200" placeholder="向星图智研提问"></textarea><div class="composer-actions"><span id="research-status" aria-live="polite"></span><button id="research-submit" type="submit" title="发送" aria-label="发送">↑</button></div></form>
+    </section></main>
+  </div>
+</div>
 <script src="{{ url_for('static', filename='theme.js') }}"></script><script src="{{ url_for('static', filename='stella_research.js') }}"></script>
 </body></html>

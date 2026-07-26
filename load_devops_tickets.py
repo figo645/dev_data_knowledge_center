@@ -9,7 +9,7 @@ import pandas as pd
 
 ROOT = os.path.dirname(__file__)
 PSQL = os.getenv('PSQL_BIN', '/opt/homebrew/bin/psql')
-DATABASE_URL = os.getenv('DATABASE_URL', 'postgresql://127.0.0.1:55432/jira_delivery_metrics')
+DATABASE_URL = os.getenv('DATABASE_URL', 'postgresql:///jira_delivery_metrics?host=/tmp&port=5432')
 SOURCE = '/Users/xuchenfei/Documents/咨询/百度云同步盘/#网盘同步资料/聚科联诚Service Offering/2026沃尔沃重要文件/Jira 2026-04-30T09_24_43+0800 devops工单.xls'
 
 

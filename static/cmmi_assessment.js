@@ -187,11 +187,11 @@ function renderGovernanceVisual(source, text) {
 function renderTeamMatrix(entities, isOrganization) {
   if (!entities.length) return null;
   const section = document.createElement('section'); section.className = 'team-matrix';
-  const title = document.createElement('h4'); title.textContent = isOrganization ? '组织下团队会议热度矩阵' : '团队 / 项目集会议热度矩阵';
-  const note = document.createElement('p'); note.textContent = isOrganization ? '点击任一团队，查看该团队的会议治理证据、待验证缺口与改进建议。团队观察不纳入组织级产出物证据，也不推断 CMMI 等级。' : '显示当前范围的过程证据状态与沟通闭环观察，不显示或推断 CMMI 等级、成熟度级别或过程域分数。';
+  const title = document.createElement('h4'); title.textContent = isOrganization ? '团队过程协同成熟度观察' : '团队 / 项目集过程协同观察';
+  const note = document.createElement('p'); note.textContent = isOrganization ? '覆盖当期所有有交付故事点的团队。通过沟通会议记录、过程证据与闭环情况形成观察，用于定位待补证团队；不推断 CMMI 等级。' : '显示当前范围的过程证据状态与沟通闭环观察，不显示或推断 CMMI 等级、成熟度级别或过程域分数。';
   const table = document.createElement('div'); table.className = 'matrix-table';
-  const head = document.createElement('div'); head.className = 'matrix-head'; ['团队 / 项目集', '沟通记录', '过程证据', '观察'].forEach((label) => { const cell = document.createElement('span'); cell.textContent = label; head.append(cell); }); table.append(head);
-  entities.slice(0, 12).forEach((entity) => {
+  const head = document.createElement('div'); head.className = 'matrix-head'; ['团队 / 项目集', '沟通会议', '协同证据', '过程观察'].forEach((label) => { const cell = document.createElement('span'); cell.textContent = label; head.append(cell); }); table.append(head);
+  entities.forEach((entity) => {
     const evidenceCount = numeric(entity.meeting_count); const quality = numeric(entity.quality);
     const status = evidenceCount === null || evidenceCount === 0 ? 'red' : evidenceCount < 3 || (quality !== null && quality < 3) ? 'yellow' : 'blue';
     const row = document.createElement('button'); row.type = 'button'; row.className = `matrix-row is-${status}`;
@@ -244,7 +244,12 @@ function renderMetricSummary() {
     number.format(summary.action_item_count || 0),
   ];
   document.querySelectorAll('#metric-summary strong').forEach((node, index) => { node.textContent = values[index]; });
-  document.querySelector('#scope').textContent = `${state.payload.periods.length} 个${state.grain === 'month' ? '月度' : state.grain === 'quarter' ? '季度' : '年度'}周期 · 组织级 PA 证据归纳；团队级内容在下方会议热度矩阵中展开。`;
+  document.querySelector('#scope').textContent = `${state.payload.periods.length} 个${state.grain === 'month' ? '月度' : state.grain === 'quarter' ? '季度' : '年度'}交付效能周期 · 组织级 PA 证据归纳；全部交付团队的过程协同成熟度观察在下方展开。`;
+}
+
+function applyContextSummary(source) {
+  state.payload.summary = source.summary || {};
+  renderMetricSummary();
 }
 
 function teamDetailValue(value, suffix = '') {
@@ -304,10 +309,11 @@ async function loadSnapshot() {
   const target = await targetResponse.json();
   const snapshot = (await response.json()).snapshot;
   const snapshotTarget = Number(snapshot?.source_metrics?.target_maturity_level);
-  if (snapshot && snapshotTarget === Number(target.target_level)) { renderSnapshot(snapshot); return; }
+  if (snapshot && snapshotTarget === Number(target.target_level)) { applyContextSummary(snapshot.source_metrics || {}); renderSnapshot(snapshot); return; }
   const preview = await fetch(`/api/meetings/cmmi-assessment/context?${new URLSearchParams(scope)}`);
   if (!preview.ok) throw new Error('CMMI PA 证据预览加载失败');
   const source = (await preview.json()).context;
+  applyContextSummary(source);
   document.querySelector('#cmmi-model').textContent = '未调用模型 · 实时 PA 证据预览';
   document.querySelector('#cmmi-created').textContent = snapshot ? `旧快照基于目标 L${snapshotTarget || '--'}` : '等待批量初筛快照';
   document.querySelector('#cmmi-coverage').textContent = `当前目标 L${target.target_level} · 实时要求预览`;
@@ -316,11 +322,13 @@ async function loadSnapshot() {
 }
 
 async function load() {
-  const response = await fetch(`/api/meetings?${new URLSearchParams({ grain: state.grain, dimension: state.dimension, period: state.period })}`);
+  const response = await fetch(`/api/cmmi/periods?${new URLSearchParams({ grain: state.grain })}`);
   if (!response.ok) throw new Error('评估范围加载失败');
   state.payload = await response.json();
-  state.period = state.payload.period;
-  renderPeriods(); renderMetricSummary(); await Promise.all([loadSnapshot(), loadInputStatus()]);
+  const availablePeriods = new Set(state.payload.periods.map((item) => item.period_start));
+  state.period = availablePeriods.has(state.period) ? state.period : state.payload.periods.at(-1)?.period_start || '';
+  if (!state.period) throw new Error('当前时间粒度没有交付效能周期。');
+  renderPeriods(); await Promise.all([loadSnapshot(), loadInputStatus()]);
   await restoreBatch();
 }
 

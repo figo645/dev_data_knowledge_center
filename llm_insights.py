@@ -2,11 +2,41 @@
 import json, os, re, uuid
 from pathlib import Path
 import time
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 from ai_audit import log_usage, log_workflow
 
 DEFAULT_MODEL = 'qwen3.5:35b'
-SUPPORTED_MODELS = ('qwen3.5:35b', 'gemma4:31b-it-q8_0')
+SUPPORTED_MODELS = ('qwen3.5:35b', 'gemma4:31b-it-q8_0', 'qwen3:4b')
+
+def _is_local_ollama_url(base_url):
+    parsed = urlparse(str(base_url or ''))
+    return parsed.hostname in {'127.0.0.1', 'localhost', '::1'} and parsed.port == 11434
+
+def _can_call_model(config):
+    return bool(config.get('api_key')) or _is_local_ollama_url(config.get('base_url'))
+
+def _request_headers(api_key, streaming=False):
+    headers = {'Content-Type':'application/json'}
+    if api_key:
+        headers['Authorization'] = 'Bearer ' + api_key
+    if streaming:
+        headers['Accept'] = 'text/event-stream'
+    return headers
+
+def _chat_messages(prompt, config):
+    return [
+        {'role':'system','content':'你是严谨、可审计的交付效能分析助手。'},
+        {'role':'user','content':prompt},
+    ]
+
+def _max_output_tokens(context, config):
+    requested = int(context.get('max_tokens', 320))
+    if _is_local_ollama_url(config.get('base_url')) and config.get('model') == 'qwen3:4b':
+        # This installed Qwen3 weight is a Thinking variant. Empirical local tests
+        # show 800 tokens ends during reasoning; 2048 reaches the final content.
+        return max(2048, min(requested, 2400))
+    return max(80, min(requested, 800))
 
 def _config_path():
     return Path(os.getenv('LLM_CONFIG_PATH', Path(__file__).with_name('llm_config.json')))
@@ -41,7 +71,8 @@ def _public_profiles(saved):
     active_id = str(saved.get('active_profile_id') or profiles[0].get('id') or 'default')
     return [{'id':str(item.get('id') or ''), 'name':str(item.get('name') or item.get('model') or '未命名配置'),
              'model':str(item.get('model') or DEFAULT_MODEL), 'base_url':str(item.get('base_url') or ''),
-             'has_api_key':bool(item.get('api_key')), 'active':str(item.get('id') or '') == active_id}
+             'has_api_key':bool(item.get('api_key')), 'local_ollama':_is_local_ollama_url(item.get('base_url')),
+             'active':str(item.get('id') or '') == active_id}
             for item in profiles if isinstance(item, dict)]
 
 def model_settings():
@@ -124,15 +155,15 @@ def model_health():
         'base_url': config['base_url'],
         'model': config['model'],
         'api_key_configured': bool(config['api_key']),
-        'status': 'not_configured' if not config['api_key'] else 'checking',
+        'status': 'checking' if _can_call_model(config) else 'not_configured',
         'model_available': None,
     }
-    if not config['api_key']:
+    if not _can_call_model(config):
         return result
     try:
         request = Request(
             config['base_url'] + '/models',
-            headers={'Authorization': 'Bearer ' + config['api_key']},
+            headers=_request_headers(config['api_key']),
             method='GET',
         )
         started = time.time()
@@ -205,11 +236,11 @@ def analyze(context):
     request_id='llm_'+uuid.uuid4().hex
     prompt=_prompt(context)
     started=time.time()
-    if key:
+    if _can_call_model(config):
         try:
-            max_tokens = max(80, min(int(context.get('max_tokens', 320)), 800))
-            body=json.dumps({'model':model,'messages':[{'role':'system','content':'你是严谨、可审计的交付效能分析助手。'},{'role':'user','content':prompt}],'temperature':0.1,'stream':False,'max_tokens':max_tokens}).encode()
-            req=Request(base+'/chat/completions',data=body,headers={'Authorization':'Bearer '+key,'Content-Type':'application/json'},method='POST')
+            max_tokens = _max_output_tokens(context, config)
+            body=json.dumps({'model':model,'messages':_chat_messages(prompt, config),'temperature':0.1,'stream':False,'max_tokens':max_tokens}).encode()
+            req=Request(base+'/chat/completions',data=body,headers=_request_headers(key),method='POST')
             timeout_seconds = config['timeout_seconds']
             # Zero means wait for the model to finish; do not mistake long inference for failure.
             with urlopen(req, timeout=timeout_seconds or None) as response: payload=json.loads(response.read())
@@ -225,14 +256,14 @@ def analyze_stream(context):
     config=_config(); key=config['api_key']; base=config['base_url']; model=config['model']
     request_id='llm_'+uuid.uuid4().hex; prompt=_prompt(context); started=time.time(); parts=[]
     yield {'event':'meta','data':{'request_id':request_id,'provider':'open_webui','model':model,'status':'started'}}
-    if not key:
+    if not _can_call_model(config):
         fallback=_fallback(context); log_usage(_audit_feature(context),'rule','',prompt,fallback['text'],0,'fallback',request_id=request_id); log_workflow(context,'fallback',0,'rule')
         yield {'event':'complete','data':{'status':'fallback','provider':'rule_based_fallback','request_id':request_id,'analysis':fallback['text'],'warning':fallback['warning']}}
         return
     try:
-        max_tokens = max(80, min(int(context.get('max_tokens', 320)), 800))
-        body=json.dumps({'model':model,'messages':[{'role':'system','content':'你是严谨、可审计的交付效能分析助手。'},{'role':'user','content':prompt}],'temperature':0.1,'stream':True,'max_tokens':max_tokens}).encode()
-        req=Request(base+'/chat/completions',data=body,headers={'Authorization':'Bearer '+key,'Content-Type':'application/json','Accept':'text/event-stream'},method='POST')
+        max_tokens = _max_output_tokens(context, config)
+        body=json.dumps({'model':model,'messages':_chat_messages(prompt, config),'temperature':0.1,'stream':True,'max_tokens':max_tokens}).encode()
+        req=Request(base+'/chat/completions',data=body,headers=_request_headers(key, streaming=True),method='POST')
         with urlopen(req, timeout=config['timeout_seconds'] or None) as response:
             for raw_line in response:
                 line=raw_line.decode('utf-8', errors='replace').strip()
@@ -252,7 +283,10 @@ def analyze_stream(context):
     except Exception as error:
         fallback=_fallback(context); elapsed=(time.time()-started)*1000
         log_usage(_audit_feature(context),'open_webui',model,prompt,fallback['text'],elapsed,'fallback',request_id=request_id); log_workflow(context,'fallback',elapsed,'open_webui')
-        yield {'event':'complete','data':{'status':'fallback','provider':'rule_based_fallback','request_id':request_id,'analysis':fallback['text'],'warning':'模型调用失败，已切换至规则解读：'+str(error)}}
+        detail = str(error)
+        if _is_local_ollama_url(base) and model == 'qwen3:4b' and '模型流未包含可展示内容' in detail:
+            detail = '当前本机 qwen3:4b 为 Thinking 权重，在输出预算内仅生成内部推理，未生成可展示结论。请切换到 Gemma，或安装 Qwen3 4B Instruct / 升级支持 think:false 的 Ollama。'
+        yield {'event':'complete','data':{'status':'fallback','provider':'rule_based_fallback','request_id':request_id,'analysis':fallback['text'],'warning':'模型调用失败，已切换至规则解读：'+detail}}
 
 def _fallback(c):
     if c.get('assessment_kind') == 'stella_research':

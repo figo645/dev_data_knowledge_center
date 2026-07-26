@@ -133,6 +133,14 @@ def test_given_pmo_evidence_signals_when_a_manager_opens_the_action_center_then_
         assert source_name in backend
 
 
+def test_given_the_local_qwen3_profile_when_it_streams_a_chart_insight_then_the_adapter_keeps_private_reasoning_out_of_the_visible_result():
+    adapter = (ROOT / 'llm_insights.py').read_text()
+
+    # The stream still emits only final content, never the model's reasoning field.
+    assert "get('delta') or {}).get('content')" in adapter
+    assert "get('delta') or {}).get('reasoning')" not in adapter
+
+
 def test_given_the_workforce_management_page_when_opened_then_people_team_account_and_movement_views_are_available():
     page = (ROOT / 'templates' / 'workforce.html').read_text()
     source = (ROOT / 'static' / 'workforce.js').read_text()

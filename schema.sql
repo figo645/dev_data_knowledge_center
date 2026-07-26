@@ -113,9 +113,14 @@ CREATE TABLE sa_team_mapping_seed (
 CREATE TABLE sa_team_assignments (
     quarter_start date NOT NULL, quarter_end date NOT NULL, sa_name text NOT NULL,
     delivery_team text NOT NULL, seed_team text NOT NULL, mapping_method text NOT NULL,
-    confidence numeric(4,3) NOT NULL, PRIMARY KEY (quarter_start, sa_name, delivery_team)
+    confidence numeric(4,3) NOT NULL, workforce_count numeric NOT NULL DEFAULT 0,
+    throughput_per_100_story_points numeric, assignment_score numeric,
+    PRIMARY KEY (quarter_start, sa_name, delivery_team)
 );
 CREATE INDEX sa_team_assignment_lookup_idx ON sa_team_assignments (delivery_team, quarter_start);
+ALTER TABLE sa_team_assignments ADD COLUMN IF NOT EXISTS workforce_count numeric NOT NULL DEFAULT 0;
+ALTER TABLE sa_team_assignments ADD COLUMN IF NOT EXISTS throughput_per_100_story_points numeric;
+ALTER TABLE sa_team_assignments ADD COLUMN IF NOT EXISTS assignment_score numeric;
 
 CREATE TABLE sa_metric_eav (
     time_grain text NOT NULL, period_start date NOT NULL, period_label text NOT NULL,
@@ -174,3 +179,25 @@ CREATE TABLE agent_workflow_runs (
     context jsonb NOT NULL DEFAULT '{}'::jsonb, created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX agent_workflow_runs_created_idx ON agent_workflow_runs (created_at DESC);
+
+-- Persistent, browser-scoped conversation memory for the Stella research agent.
+CREATE TABLE IF NOT EXISTS stella_research_conversations (
+    conversation_id text PRIMARY KEY,
+    client_id text NOT NULL,
+    title text NOT NULL DEFAULT '新对话',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS stella_research_conversations_client_idx
+    ON stella_research_conversations (client_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS stella_research_messages (
+    id bigserial PRIMARY KEY,
+    conversation_id text NOT NULL REFERENCES stella_research_conversations(conversation_id) ON DELETE CASCADE,
+    role text NOT NULL CHECK (role IN ('user', 'assistant')),
+    content text NOT NULL,
+    metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS stella_research_messages_conversation_idx
+    ON stella_research_messages (conversation_id, id);

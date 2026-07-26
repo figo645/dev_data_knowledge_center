@@ -11,12 +11,17 @@ CREATE TABLE IF NOT EXISTS meeting_records (
     risk_score numeric(3,1) NOT NULL CHECK (risk_score BETWEEN 0 AND 5),
     cmmi_score numeric(3,1) NOT NULL CHECK (cmmi_score BETWEEN 1 AND 5),
     action_item_count integer NOT NULL DEFAULT 0,
-    source_kind text NOT NULL CHECK (source_kind IN ('simulated_from_review_ledger')),
+    source_kind text NOT NULL CHECK (source_kind IN ('simulated_from_review_ledger', 'cmmi_review_ledger')),
     source_template_title text NOT NULL,
     source_file text NOT NULL,
     simulation_note text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE meeting_records
+    DROP CONSTRAINT IF EXISTS meeting_records_source_kind_check;
+ALTER TABLE meeting_records
+    ADD CONSTRAINT meeting_records_source_kind_check
+    CHECK (source_kind IN ('simulated_from_review_ledger', 'cmmi_review_ledger'));
 CREATE INDEX IF NOT EXISTS meeting_records_reporting_idx ON meeting_records (occurred_at, delivery_team, project, meeting_type);
 
 CREATE TABLE IF NOT EXISTS meeting_metric_eav (

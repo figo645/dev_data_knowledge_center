@@ -4,7 +4,7 @@ import pandas as pd
 
 ROOT = os.path.dirname(__file__)
 PSQL = os.getenv('PSQL_BIN', '/opt/homebrew/bin/psql')
-DATABASE_URL = os.getenv('DATABASE_URL', 'postgresql://127.0.0.1:55432/jira_delivery_metrics')
+DATABASE_URL = os.getenv('DATABASE_URL', 'postgresql:///jira_delivery_metrics?host=/tmp&port=5432')
 SOURCES = {
     'B端': '/Users/xuchenfei/Downloads/B端运维工单系统_20260119014534_1768758334108.csv',
     'C端': '/Users/xuchenfei/Downloads/C端运维工单系统_20260119014147_1768758107807.csv',
