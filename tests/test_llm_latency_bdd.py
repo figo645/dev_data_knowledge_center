@@ -9,6 +9,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import llm_insights as insights
 import app as web_app
 
+@pytest.fixture(autouse=True)
+def model_policy_defaults_to_enabled():
+    """Protocol tests opt into model mode unless a scenario disables it."""
+    insights.set_capability_provider(lambda: True)
+    yield
+    insights.set_capability_provider(web_app.ai_capability_enabled)
+
 class FakeResponse:
     def __init__(self): self.payload = {"choices": [{"message": {"content": "ok"}}]}
     def read(self): return json.dumps(self.payload).encode()
@@ -73,9 +80,61 @@ def test_given_model_fallback_when_chart_api_returns_then_response_has_a_stable_
     assert response.status_code == 200
     body = response.get_json()
     assert body["status"] == "fallback"
-    assert body["provider"] == "rule_based_fallback"
+    assert body["provider"] == "algorithmic"
     assert body["request_id"] == "llm_contract123"
     assert body["analysis"]
+
+def test_given_global_ai_policy_is_disabled_when_any_analysis_is_requested_then_no_model_http_request_is_made(monkeypatch):
+    calls = []
+    monkeypatch.setattr(insights, "_config", lambda: {"api_key":"test", "base_url":"http://model/api", "model":"gemma4:31b-it-q8_0", "timeout_seconds":0})
+    monkeypatch.setattr(insights, "_capability_provider", lambda: False)
+    monkeypatch.setattr(insights, "log_usage", lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr(insights, "log_workflow", lambda *args, **kwargs: None)
+    monkeypatch.setattr(insights, "urlopen", lambda *_args, **_kwargs: pytest.fail("disabled policy must not call a model"))
+
+    result = insights.analyze({"title":"月度趋势", "throughput":20, "defects":1})
+    events = list(insights.analyze_stream({"title":"月度趋势", "throughput":20, "defects":1}))
+
+    assert result["mode"] == "fallback"
+    assert "全局模型能力已关闭" in result["warning"]
+    assert [item["event"] for item in events] == ["meta", "complete"]
+    assert events[-1]["data"]["provider"] == "algorithmic"
+    assert calls and all(item[0][1] == "algorithmic" for item in calls)
+
+def test_given_admin_disables_ai_when_chart_and_stella_are_called_then_the_policy_is_persisted_and_adapter_is_gated(monkeypatch):
+    statements = []
+    def fake_query(sql):
+        statements.append(sql)
+        if "SELECT setting_value" in sql:
+            return [{"setting_value": '{"enabled": false}'}]
+        return []
+    monkeypatch.setattr(web_app, "query", fake_query)
+    insights.set_capability_provider(web_app.ai_capability_enabled)
+    monkeypatch.setattr(insights, "urlopen", lambda *_args, **_kwargs: pytest.fail("persisted disabled policy must not call a model"))
+    monkeypatch.setattr(insights, "log_usage", lambda *args, **kwargs: None)
+    monkeypatch.setattr(insights, "log_workflow", lambda *args, **kwargs: None)
+
+    client = web_app.app.test_client()
+    saved = client.post('/api/admin/ai-capability', json={"enabled": False})
+    chart = client.post('/api/ai/analyze', json={"context": {"subject":"月度趋势", "throughput":12, "defects":1}})
+
+    assert saved.status_code == 200 and saved.get_json()["enabled"] is False
+    assert any("ai_capability_mode" in statement for statement in statements)
+    assert chart.status_code == 200
+    assert chart.get_json()["provider"] == "algorithmic"
+    assert "全局模型能力已关闭" in chart.get_json()["warning"]
+
+def test_given_admin_model_panel_when_rendered_then_it_exposes_one_global_persisted_ai_policy_switch():
+    page = (Path(__file__).resolve().parents[1] / 'templates' / 'ai_admin.html').read_text()
+    source = (Path(__file__).resolve().parents[1] / 'static' / 'ai_admin.js').read_text()
+    schema = (Path(__file__).resolve().parents[1] / 'schema.sql').read_text()
+    backend = (Path(__file__).resolve().parents[1] / 'app.py').read_text()
+
+    assert 'id="ai-capability-toggle"' in page
+    assert 'role="switch"' in page
+    assert '/api/admin/ai-capability' in source
+    assert "AI_CAPABILITY_SETTING = 'ai_capability_mode'" in backend
+    assert "VALUES ('ai_capability_mode', '{\"enabled\": true}'::jsonb)" in schema
 
 def test_given_model_success_when_chart_api_returns_then_response_has_a_stable_contract(monkeypatch):
     monkeypatch.setattr(web_app, "analyze", lambda context: {

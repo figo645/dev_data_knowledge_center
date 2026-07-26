@@ -12,6 +12,10 @@ INSERT INTO metric_settings (setting_key, setting_value)
 VALUES ('cmmi_target_maturity_level', '{"level": 3}'::jsonb)
 ON CONFLICT (setting_key) DO NOTHING;
 
+INSERT INTO metric_settings (setting_key, setting_value)
+VALUES ('ai_capability_mode', '{"enabled": true}'::jsonb)
+ON CONFLICT (setting_key) DO NOTHING;
+
 CREATE TABLE jira_stories (
     issue_key text PRIMARY KEY,
     summary text,

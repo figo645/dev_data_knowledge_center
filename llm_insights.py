@@ -8,6 +8,19 @@ from ai_audit import log_usage, log_workflow
 
 DEFAULT_MODEL = 'qwen3.5:35b'
 SUPPORTED_MODELS = ('qwen3.5:35b', 'gemma4:31b-it-q8_0', 'qwen3:4b')
+_capability_provider = lambda: True
+
+def set_capability_provider(provider):
+    """Install the application's persisted AI capability policy."""
+    global _capability_provider
+    _capability_provider = provider
+
+def _capability_enabled():
+    try:
+        return bool(_capability_provider())
+    except Exception:
+        # A policy lookup failure must not accidentally permit an inference.
+        return False
 
 def _is_local_ollama_url(base_url):
     parsed = urlparse(str(base_url or ''))
@@ -236,6 +249,12 @@ def analyze(context):
     request_id='llm_'+uuid.uuid4().hex
     prompt=_prompt(context)
     started=time.time()
+    if not _capability_enabled():
+        fallback = _fallback(context, disabled=True)
+        log_usage(_audit_feature(context),'algorithmic','',prompt,fallback['text'],0,'fallback',request_id=request_id)
+        log_workflow(context,'fallback',0,'algorithmic')
+        fallback.update({'request_id':request_id, 'warning':'全局模型能力已关闭，当前使用算法、规则与已检索证据生成结论。'})
+        return fallback
     if _can_call_model(config):
         try:
             max_tokens = _max_output_tokens(context, config)
@@ -255,6 +274,13 @@ def analyze_stream(context):
     """Yield public SSE events while retaining one fixed model protocol and audit path."""
     config=_config(); key=config['api_key']; base=config['base_url']; model=config['model']
     request_id='llm_'+uuid.uuid4().hex; prompt=_prompt(context); started=time.time(); parts=[]
+    if not _capability_enabled():
+        fallback = _fallback(context, disabled=True)
+        log_usage(_audit_feature(context),'algorithmic','',prompt,fallback['text'],0,'fallback',request_id=request_id)
+        log_workflow(context,'fallback',0,'algorithmic')
+        yield {'event':'meta','data':{'request_id':request_id,'provider':'algorithmic','model':'算法与检索','status':'fallback'}}
+        yield {'event':'complete','data':{'status':'fallback','provider':'algorithmic','request_id':request_id,'analysis':fallback['text'],'warning':'全局模型能力已关闭，当前使用算法、规则与已检索证据生成结论。'}}
+        return
     yield {'event':'meta','data':{'request_id':request_id,'provider':'open_webui','model':model,'status':'started'}}
     if not _can_call_model(config):
         fallback=_fallback(context); log_usage(_audit_feature(context),'rule','',prompt,fallback['text'],0,'fallback',request_id=request_id); log_workflow(context,'fallback',0,'rule')
@@ -288,16 +314,17 @@ def analyze_stream(context):
             detail = '当前本机 qwen3:4b 为 Thinking 权重，在输出预算内仅生成内部推理，未生成可展示结论。请切换到 Gemma，或安装 Qwen3 4B Instruct / 升级支持 think:false 的 Ollama。'
         yield {'event':'complete','data':{'status':'fallback','provider':'rule_based_fallback','request_id':request_id,'analysis':fallback['text'],'warning':'模型调用失败，已切换至规则解读：'+detail}}
 
-def _fallback(c):
+def _fallback(c, disabled=False):
+    policy_notice = '全局模型能力已关闭，当前使用算法、规则与已检索证据生成结论。' if disabled else '模型不可用，当前为受控事实提示。'
     if c.get('assessment_kind') == 'stella_research':
         scope = c.get('scope') or {}
         labels = '、'.join(c.get('route_trace') or []) or '交付效率、质量与知识检索'
-        return {'mode':'fallback', 'text':f"结论：当前模型不可用，已完成受控事实采集。\n事实依据：范围为 {scope.get('period_label') or '当前可用周期'}，路由为 {labels}。\n解读与待验证假设：请先对照事实依据中的指标变化与数据边界。\n建议的下一步核查：核验故事点、完成状态、工单与发布记录的周期一致性。\n数据边界：本结果不构成个人评价或正式 CMMI 定级。", 'warning':'模型不可用，当前为受控事实提示。'}
+        return {'mode':'fallback', 'text':f"结论：{policy_notice}\n事实依据：范围为 {scope.get('period_label') or '当前可用周期'}，路由为 {labels}。\n解读与待验证假设：请先对照事实依据中的指标变化与数据边界。\n建议的下一步核查：核验故事点、完成状态、工单与发布记录的周期一致性。\n数据边界：本结果不构成个人评价或正式 CMMI 定级。", 'warning':policy_notice}
     if c.get('meeting_count') is not None:
         name=c.get('entity_name') or c.get('title','当前会议图表')
-        return {'mode':'fallback','text':f"证据摘要：{name} 在 {c.get('period','当前范围')} 已纳入 {c.get('meeting_count')} 条会议治理记录与 {c.get('meeting_hours')} 小时沟通投入。该信息仅用于识别过程证据覆盖、行动项闭环和风险升级的验证重点，不构成 CMMI 等级、成熟度或过程域能力评分。建议优先抽样核查行动项关闭证据、会议类型配置与跨团队风险升级记录。",'warning':'未配置 LLM_API_KEY，当前为规则解读。'}
+        return {'mode':'fallback','text':f"证据摘要：{name} 在 {c.get('period','当前范围')} 已纳入 {c.get('meeting_count')} 条会议治理记录与 {c.get('meeting_hours')} 小时沟通投入。该信息仅用于识别过程证据覆盖、行动项闭环和风险升级的验证重点，不构成 CMMI 等级、成熟度或过程域能力评分。建议优先抽样核查行动项关闭证据、会议类型配置与跨团队风险升级记录。",'warning':policy_notice if disabled else '未配置 LLM_API_KEY，当前为规则解读。'}
     t=float(c.get('throughput') or 0); d=float(c.get('defects') or 0); rank=c.get('rank'); name=c.get('entity_name') or c.get('title','当前图表')
     text=f"现状：{name} 的百人天吞吐量为 {t:.2f}，百人天缺陷率为 {d:.2f}。"
     if rank: text+=f" 当前综合排名为第 {rank}。"
     text+=" 建议先核查完成故事点规模、缺陷关闭状态和团队人员/团队映射变化；指标仅反映结果，不能单独证明根因。"
-    return {'mode':'fallback','text':text,'warning':'未配置 LLM_API_KEY，当前为规则解读。'}
+    return {'mode':'fallback','text':text,'warning':policy_notice if disabled else '未配置 LLM_API_KEY，当前为规则解读。'}

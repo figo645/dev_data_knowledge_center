@@ -37,12 +37,19 @@ def query(sql):
 
 def active_team_months():
     return query("""
-      WITH active AS (
-        SELECT period_start, dimension_value AS delivery_team
+      WITH timeline AS (
+        SELECT date '2024-01-01' AS start_month, max(period_start) AS end_month
         FROM metric_eav
         WHERE time_grain='month' AND dimension_type='team'
           AND metric_key='delivery_completed_story_points' AND metric_value > 0
-          AND period_start BETWEEN '2024-01-01' AND '2026-04-01'
+          AND period_start >= date '2024-01-01'
+      ), active AS (
+        SELECT period_start, dimension_value AS delivery_team
+        FROM metric_eav CROSS JOIN timeline
+        WHERE time_grain='month' AND dimension_type='team'
+          AND metric_key='delivery_completed_story_points' AND metric_value > 0
+          AND period_start BETWEEN timeline.start_month AND timeline.end_month
+          AND dimension_value <> '未分配交付团队'
       ), project_rank AS (
         SELECT date_trunc('month', resolved_at)::date AS period_start,
           coalesce(nullif(delivery_team,''),'未分配交付团队') AS delivery_team,
@@ -50,7 +57,9 @@ def active_team_months():
           row_number() OVER (PARTITION BY date_trunc('month', resolved_at)::date,
             coalesce(nullif(delivery_team,''),'未分配交付团队') ORDER BY count(*) DESC,
             coalesce(nullif(project,''),'未分配项目集')) AS rank
-        FROM jira_issues WHERE resolved_at >= '2024-01-01' AND resolved_at < '2026-05-01'
+        FROM jira_issues CROSS JOIN timeline
+        WHERE resolved_at >= timeline.start_month
+          AND resolved_at < timeline.end_month + interval '1 month'
         GROUP BY 1,2,3
       )
       SELECT active.period_start, active.delivery_team, coalesce(project_rank.project,'未分配项目集') AS project,
@@ -88,7 +97,7 @@ def records(rows):
                 'completeness_score': completeness, 'traceability_score': traceability,
                 'evidence_link': f'simulation:deliverable:{evidence_date:%Y%m}:{seed:x}:{index + 1}',
                 'source_date_known': 'true',
-                'temporal_note': '模拟数据：依据当月存在有效 Jira 故事点的团队与项目集生成，仅用于 2024-01 至 2026-04 趋势和交互演示，不作为审计或真实 CMMI 证据。',
+        'temporal_note': '模拟数据：依据当月存在有效 Jira 故事点的团队、主项目集和季度 SA 映射生成，仅用于研发效能时间线趋势和交互演示，不作为审计或真实 CMMI 证据。',
             })
     return output
 
@@ -96,7 +105,7 @@ def records(rows):
 def main():
     source = active_team_months()
     if not source:
-        raise SystemExit('未找到 2024-01 至 2026-04 的有效团队月份，未写入模拟产出物。')
+        raise SystemExit('未找到 2024-01 起与研发效能时间线匹配的有效团队月份，未写入模拟产出物。')
     data = records(source)
     with OUTPUT.open('w', newline='', encoding='utf-8') as stream:
         writer = csv.DictWriter(stream, fieldnames=FIELDS)
@@ -105,13 +114,13 @@ def main():
         'BEGIN;',
         f"DELETE FROM cmmi_deliverable_evidence WHERE upload_id='{UPLOAD_ID}';",
         f"DELETE FROM cmmi_evidence_uploads WHERE upload_id='{UPLOAD_ID}';",
-        f"INSERT INTO cmmi_evidence_uploads (upload_id,evidence_type,source_filename,row_count,columns) VALUES ('{UPLOAD_ID}','deliverable','simulated_deliverable_timeline_2024_2026.csv',{len(data)},'[\"simulation\",\"2024-01..2026-04\",\"active Jira teams\"]'::jsonb);",
+        f"INSERT INTO cmmi_evidence_uploads (upload_id,evidence_type,source_filename,row_count,columns) VALUES ('{UPLOAD_ID}','deliverable','simulated_deliverable_timeline_2024_2026.csv',{len(data)},'[\"simulation\",\"2024 onward through latest delivery month\",\"active Jira teams\"]'::jsonb);",
         'COMMIT;',
     ])
     subprocess.run([PSQL, DB, '-v', 'ON_ERROR_STOP=1', '-c', sql], check=True)
     subprocess.run([PSQL, DB, '-v', 'ON_ERROR_STOP=1', '-c',
                     f"\\copy cmmi_deliverable_evidence ({', '.join(FIELDS)}) FROM '{OUTPUT}' WITH (FORMAT csv, HEADER true)"], check=True)
-    print(f'Inserted {len(data)} simulated dated deliverables from {len(source)} active team-months; existing uploads were retained.')
+    print(f'Inserted {len(data)} simulated dated deliverables from {len(source)} active team-months, {source[0]["period_start"]} through {source[-1]["period_start"]}; existing uploads were retained.')
 
 
 if __name__ == '__main__':

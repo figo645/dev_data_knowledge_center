@@ -16,7 +16,7 @@ from urllib.request import Request, urlopen
 import pandas as pd
 from flask import Flask, Response, jsonify, render_template, request, send_file, stream_with_context
 from llm_insights import (activate_model_profile, analyze, analyze_stream, delete_model_profile,
-                          model_health, model_settings, save_model_profile, update_model)
+                          model_health, model_settings, save_model_profile, set_capability_provider, update_model)
 from knowledge_graph import make_document, row_vector, score, seed_documents, vectorize
 from stella_research import collect_facts as stella_collect_facts, options as stella_options, question_title as stella_question_title, safe_scope as stella_safe_scope
 
@@ -27,6 +27,7 @@ PSQL = os.getenv("PSQL_BIN", "/opt/homebrew/bin/psql")
 GRAINS = {"month": "月度", "week": "周度", "quarter": "季度", "year": "年度", "sprint": "Sprint"}
 DIMENSIONS = {"all": "全部", "team": "交付团队", "project": "项目集"}
 CMMI_TARGET_SETTING = 'cmmi_target_maturity_level'
+AI_CAPABILITY_SETTING = 'ai_capability_mode'
 WORKFLOW_CATALOG = [
     {'id':'delivery_efficiency_insight','title':'交付效能智能解读','summary':'以当前图表范围为输入，生成基于指标的可验证解读。','trigger':'图表角落的智能解读按钮','nodes':[
         {'id':'metric_snapshot','title':'指标快照','settings':'读取当前筛选范围、吞吐量、缺陷率与排名。'},
@@ -80,6 +81,25 @@ def cmmi_target_level():
     except (TypeError, ValueError, json.JSONDecodeError):
         return 3
     return value if value in {3, 4, 5} else 3
+
+def ai_capability_enabled():
+    """Return the persisted global inference policy.
+
+    A missing setting preserves the historic model-enabled behaviour; an
+    explicit false value prevents every adapter call from reaching a model.
+    """
+    rows = query(f"SELECT setting_value FROM metric_settings WHERE setting_key={sql_lit(AI_CAPABILITY_SETTING)}")
+    if not rows:
+        return True
+    value = rows[0].get('setting_value')
+    try:
+        value = json.loads(value) if isinstance(value, str) else value
+        enabled = value.get('enabled') if isinstance(value, dict) else value
+        return enabled if isinstance(enabled, bool) else True
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return True
+
+set_capability_provider(ai_capability_enabled)
 
 def query(sql):
     result = subprocess.run([PSQL, DATABASE_URL, "--csv", "-v", "ON_ERROR_STOP=1", "-c", sql], text=True, capture_output=True, check=True)
@@ -1172,14 +1192,29 @@ def knowledge_asset_data():
         ) AS domain(code, name, matched) WHERE domain.matched
       ) SELECT code, name, count(DISTINCT id) AS value
       FROM mapped GROUP BY code, name ORDER BY value DESC, code""")
-    trend = query("""SELECT date_trunc('month', evidence_date)::date AS period_start,
+    trend = query("""WITH delivery_bounds AS (
+        SELECT date '2024-01-01' AS start_month, max(period_start) AS end_month
+        FROM metric_eav
+        WHERE time_grain='month' AND dimension_type='all'
+          AND metric_key='delivery_completed_story_points' AND metric_value > 0
+          AND period_start >= date '2024-01-01'
+      ) SELECT date_trunc('month', evidence_date)::date AS period_start,
         to_char(evidence_date, 'YYYY-MM') AS period_label, count(*) AS added_count
-      FROM cmmi_deliverable_evidence WHERE source_date_known=true
+      FROM cmmi_deliverable_evidence CROSS JOIN delivery_bounds
+      WHERE source_date_known=true
+        AND evidence_date >= delivery_bounds.start_month
+        AND evidence_date < delivery_bounds.end_month + interval '1 month'
       GROUP BY 1,2 ORDER BY 1""")
+    simulated_range_rows = query("""SELECT to_char(min(evidence_date), 'YYYY-MM') AS start_label,
+        to_char(max(evidence_date), 'YYYY-MM') AS end_label
+      FROM cmmi_deliverable_evidence WHERE upload_id='simulation_deliverable_timeline_2024_2026'""")
+    simulated_range = simulated_range_rows[0] if simulated_range_rows else {}
+    simulated_timeline = (f"{simulated_range.get('start_label')} 至 {simulated_range.get('end_label')}"
+                          if simulated_range.get('start_label') and simulated_range.get('end_label') else '无')
     return jsonify({'summary':summary, 'assets':assets,
                     'distributions': {'type':by_type, 'project':by_project, 'review':by_review, 'cmmi_domain':cmmi_domains},
                     'trend':trend,
-                    'trend_notice':'趋势包含明确标识的 2024-01 至 2026-04 模拟产出物时间序列；现有上传的无日期真实基线仍仅作为当前库存展示。',
+                    'trend_notice':f'趋势包含明确标识的 {simulated_timeline} 模拟产出物时间序列；现有上传的无日期真实基线仍仅作为当前库存展示。',
                     'cmmi_domain_notice':'过程域图为产出物证据标签映射，可用于识别证据覆盖与补证方向；不代表 CMMI 成熟度或能力评级。'})
 
 @app.get('/ai-admin')
@@ -1234,6 +1269,24 @@ def admin_model_config():
         return jsonify(update_model(str(payload.get('model', '')).strip()))
     except ValueError as error:
         return jsonify({'error': str(error)}), 400
+
+@app.route('/api/admin/ai-capability', methods=['GET', 'POST'])
+def admin_ai_capability():
+    if request.method == 'GET':
+        enabled = ai_capability_enabled()
+        return jsonify({'enabled': enabled,
+                        'mode': 'model_enhanced' if enabled else 'algorithmic_retrieval',
+                        'notice': '模型增强模式会调用当前活动模型。' if enabled else '已关闭全部模型推理；系统仅使用算法、规则、固定事实路由与向量检索。'})
+    payload = request.get_json(silent=True) or {}
+    if not isinstance(payload.get('enabled'), bool):
+        return jsonify({'error':'enabled 必须为布尔值。'}), 400
+    enabled = payload['enabled']
+    query(f"""INSERT INTO metric_settings (setting_key, setting_value, updated_at)
+              VALUES ({sql_lit(AI_CAPABILITY_SETTING)}, {sql_lit(json.dumps({'enabled': enabled}))}::jsonb, now())
+              ON CONFLICT (setting_key) DO UPDATE SET setting_value=EXCLUDED.setting_value, updated_at=now()""")
+    return jsonify({'enabled': enabled,
+                    'mode': 'model_enhanced' if enabled else 'algorithmic_retrieval',
+                    'notice': '模型增强模式已启用。' if enabled else '模型能力已关闭；后续分析不会向任何模型服务发起推理请求。'})
 
 @app.get('/api/admin/queues')
 def admin_queues():
@@ -1470,9 +1523,7 @@ def ai_analyze_payload(payload):
     model_result = analyze({"title": subject, "entity_name": subject, **context})
     if model_result.get("mode") == "llm":
         return jsonify({"status":"completed", "analysis": model_result["text"], "provider": "open_webui", "request_id": model_result.get("request_id")})
-    throughput = context.get("throughput", "--")
-    defects = context.get("defects", "--")
-    return jsonify({"status":"fallback", "provider":"rule_based_fallback", "request_id": model_result.get("request_id"), "warning":model_result.get("warning"), "analysis": f"{subject} 在 {context.get('period','当前范围')} 的百人天吞吐量为 {throughput}，百人天缺陷率为 {defects}。请将吞吐量与同周期均值、缺陷率与团队历史趋势一起判断：吞吐量提升且缺陷率下降通常表示交付效率改善；任何偏离都应结合故事点估算、缺陷分级、发布节奏与团队变更进一步验证。建议先核查故事点完整性、故障完成状态和近期版本发布记录。"})
+    return jsonify({"status":"fallback", "provider":"algorithmic", "request_id": model_result.get("request_id"), "warning":model_result.get("warning"), "analysis": model_result["text"]})
 
 @app.post("/api/ai/analyze")
 def ai_analyze():

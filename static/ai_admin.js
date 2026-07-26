@@ -11,6 +11,24 @@ const panelCopy = {
   workflows: ['智能体工作流', '检查每个 AI 工作流的节点边界、运行记录与配置。'],
 };
 
+function renderAiCapability(config) {
+  const enabled = Boolean(config.enabled);
+  byId('ai-capability-toggle').checked = enabled;
+  byId('ai-capability-title').textContent = enabled ? '模型增强模式已启用' : '算法与检索模式已启用';
+  byId('ai-capability-description').textContent = enabled
+    ? '允许受控工作流调用活动模型；模型不可用时仍会自动使用算法降级。'
+    : '图表解读、星图智研、CMMI 初筛和知识处理仅使用算法、规则、固定事实路由与向量检索。';
+  byId('ai-capability-toggle-label').textContent = enabled ? '模型增强' : '算法与检索';
+  setMessage('ai-capability-message', config.notice || '', enabled ? 'reachable' : 'disabled');
+}
+async function loadAiCapability() { const response = await fetch('/api/admin/ai-capability'); if (!response.ok) throw new Error('智能分析运行模式加载失败'); renderAiCapability(await response.json()); }
+async function saveAiCapability(event) {
+  const toggle = event.currentTarget; const wanted = toggle.checked; toggle.disabled = true;
+  try { const response = await fetch('/api/admin/ai-capability', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:wanted})}); const data = await response.json(); if (!response.ok) throw new Error(data.error || '智能分析运行模式保存失败'); renderAiCapability(data); }
+  catch (error) { toggle.checked = !wanted; setMessage('ai-capability-message', error.message, 'error'); }
+  finally { toggle.disabled = false; }
+}
+
 function esc(value) { return String(value ?? '').replace(/[&<>"']/g, (character) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[character])); }
 function setMessage(id, text, state = '') { const node = byId(id); node.textContent = text; node.dataset.state = state; }
 function chart(id) { if (charts[id]) charts[id].dispose(); charts[id] = echarts.init(byId(id)); return charts[id]; }
@@ -113,7 +131,7 @@ function configurePanel() {
   return selected;
 }
 
-byId('check-model').addEventListener('click',checkModel); byId('save-cmmi-target').addEventListener('click',saveCmmiTarget); byId('refresh-queues').addEventListener('click',loadQueues); byId('open-model-profile').addEventListener('click',()=>openProfileDialog()); byId('model-profile-form').addEventListener('submit',saveModelProfile);
+byId('check-model').addEventListener('click',checkModel); byId('save-cmmi-target').addEventListener('click',saveCmmiTarget); byId('refresh-queues').addEventListener('click',loadQueues); byId('open-model-profile').addEventListener('click',()=>openProfileDialog()); byId('model-profile-form').addEventListener('submit',saveModelProfile); byId('ai-capability-toggle').addEventListener('change',saveAiCapability);
 byId('queue-rows').addEventListener('click',(event)=>{const button=event.target.closest('[data-queue-action]'); if(button) queueAction(button);}); byId('workflow').addEventListener('click',(event)=>{const card=event.target.closest('[data-workflow]'); if(card) showWorkflow(card.dataset.workflow).catch((error)=>window.alert(error.message));});
 window.addEventListener('resize',()=>Object.values(charts).forEach((instance)=>instance.resize()));
 window.addEventListener('themechange',()=>{
@@ -125,9 +143,9 @@ async function loadWorkflows() { const response = await fetch('/api/admin/agent-
 
 const selectedPanel = configurePanel();
 const initialLoaders = selectedPanel === 'overview'
-  ? [loadUsage(), loadWorkflows(), loadModelConfig(), loadCmmiTarget(), loadQueues()]
+  ? [loadUsage(), loadWorkflows(), loadModelConfig(), loadAiCapability(), loadCmmiTarget(), loadQueues()]
   : selectedPanel === 'models'
-    ? [loadModelConfig(), loadCmmiTarget()]
+    ? [loadModelConfig(), loadAiCapability(), loadCmmiTarget()]
     : selectedPanel === 'queues'
       ? [loadQueues()]
       : selectedPanel === 'tokens'
