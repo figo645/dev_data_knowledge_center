@@ -15,6 +15,7 @@ def log_workflow(context, status, elapsed, provider):
         'meeting_cmmi': ('cmmi_pa_screening', 'cmmi_assessment', [{'id':'evidence_collection','status':'done'},{'id':'pa_gap_mapping','status':'done'},{'id':'expert_reasoning','status':status},{'id':'snapshot_persistence','status':'done'}]),
         'knowledge_ingestion': ('knowledge_ingestion', 'knowledge_graph', [{'id':'source_parsing','status':'done'},{'id':'structure_extraction','status':status},{'id':'vector_indexing','status':'done'}]),
         'knowledge_relationship_rebuild': ('knowledge_relationship_rebuild', 'knowledge_graph', [{'id':'candidate_selection','status':'done'},{'id':'semantic_reasoning','status':status},{'id':'edge_validation','status':'done'}]),
+        'stella_research': ('stella_research', 'stella_research', [{'id':'intent_routing','status':'done'},{'id':'fact_collection','status':'done'},{'id':'model_synthesis','status':status},{'id':'knowledge_save','status':'done'}]),
     }
     workflow_id, entry, steps = workflow_map.get(kind, ('delivery_efficiency_insight', 'chart_analysis', [{'id':'metric_snapshot','status':'done'},{'id':'benchmark','status':'done'},{'id':'model_synthesis','status':status},{'id':'result','status':'done'}]))
     rid='wf_'+uuid.uuid4().hex

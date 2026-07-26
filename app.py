@@ -18,6 +18,7 @@ from flask import Flask, Response, jsonify, render_template, request, send_file,
 from llm_insights import (activate_model_profile, analyze, analyze_stream, delete_model_profile,
                           model_health, model_settings, save_model_profile, update_model)
 from knowledge_graph import make_document, row_vector, score, seed_documents, vectorize
+from stella_research import collect_facts as stella_collect_facts, options as stella_options, question_title as stella_question_title, safe_scope as stella_safe_scope
 
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 15 * 1024 * 1024
@@ -45,6 +46,11 @@ WORKFLOW_CATALOG = [
         {'id':'candidate_selection','title':'候选关系筛选','settings':'按跨来源词项相似度生成候选对。'},
         {'id':'semantic_reasoning','title':'语义关系判断','settings':'温度 0.1；最多 640 tokens；关系限定为支撑、风险信号、治理约束、验证证据、同主题。'},
         {'id':'edge_validation','title':'关系验证与写入','settings':'校验 JSON、置信度 0.50-0.95 与证据摘要后才写入。'}]},
+    {'id':'stella_research','title':'星图智研','summary':'以固定事实路由组合交付、质量、过程与运行数据，支持多轮研究与知识存档。','trigger':'知识与智能体中的星图智研','nodes':[
+        {'id':'intent_routing','title':'意图路由','settings':'关键词和用户主题选择映射到受控事实 API；不生成 SQL。'},
+        {'id':'fact_collection','title':'事实采集','settings':'仅查询统一 EAV、证据台账和透明风险规则；校验团队、项目集、SA 和周期。'},
+        {'id':'model_synthesis','title':'模型综合','settings':'温度 0.1；最多 520 tokens；流式输出，仅使用结构化事实。'},
+        {'id':'knowledge_save','title':'知识存档','settings':'用户确认后写入可检索知识段，保留事实范围与请求 ID。'}]},
 ]
 CMMI_JOB_QUEUE = Queue()
 CMMI_QUEUE_LOCK = threading.Lock()
@@ -550,6 +556,10 @@ def workforce_accounts():
 @app.get('/knowledge-graph')
 def knowledge_graph():
     return render_template('knowledge_graph.html')
+
+@app.get('/stella-research')
+def stella_research():
+    return render_template('stella_research.html')
 
 @app.get('/ops-tickets')
 def ops_tickets():
@@ -1437,6 +1447,89 @@ def ai_analyze_stream():
             yield f"event: {item['event']}\ndata: {json.dumps(item['data'], ensure_ascii=False)}\n\n"
 
     return Response(stream_with_context(event_stream()), mimetype="text/event-stream", headers={"Cache-Control":"no-cache", "X-Accel-Buffering":"no"})
+
+@app.get('/api/stella-research/options')
+def stella_research_options():
+    """Enumerations for the research scope selector; no free-form identifiers."""
+    return jsonify(stella_options(query))
+
+def stella_research_request(payload):
+    question = str(payload.get('question') or '').strip()
+    if not question:
+        raise ValueError('请输入需要研究的问题。')
+    if len(question) > 1200:
+        raise ValueError('问题最多 1200 个字符。')
+    scope, _ = stella_safe_scope(query, sql_lit, payload.get('scope'))
+    requested_topics = payload.get('topics') if isinstance(payload.get('topics'), list) else []
+    routes, trace, facts = stella_collect_facts(query, sql_lit, question, scope, requested_topics, pmo_signal_data)
+    history = payload.get('history') if isinstance(payload.get('history'), list) else []
+    bounded_history = []
+    for item in history[-6:]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get('role') or '')
+        content = str(item.get('content') or '').strip()
+        if role in {'user', 'assistant'} and content:
+            bounded_history.append({'role':role, 'content':content[:1200]})
+    knowledge = retrieve_knowledge(question + ' ' + ' '.join(trace), limit=4)
+    context = {
+        'assessment_kind':'stella_research', 'title':'星图智研', 'entity_name':scope.get('team') or scope.get('project') or scope.get('architect') or '组织范围',
+        'question':question, 'scope':scope, 'intent_routes':routes, 'route_trace':trace, 'facts':facts,
+        'knowledge_context':knowledge, 'conversation_history':bounded_history, 'max_tokens':520,
+        'data_boundary':'全部结论仅基于受控事实适配器和检索知识。不同数据源可能使用各自最新可用周期；系统不执行模型生成的 SQL，也不把过程观察作为个人绩效或正式 CMMI 定级。',
+    }
+    return context
+
+@app.post('/api/stella-research/query/stream')
+def stella_research_query_stream():
+    payload = request.get_json(silent=True) or {}
+    try:
+        context = stella_research_request(payload)
+    except (ValueError, subprocess.CalledProcessError) as error:
+        return jsonify({'error':str(error)[:240]}), 400
+
+    def event_stream():
+        # This is an auditable progress trace, not a model chain-of-thought.
+        yield f"event: routed\ndata: {json.dumps({'routes':context['intent_routes'], 'labels':context['route_trace'], 'scope':context['scope'], 'rejected':context['scope'].get('rejected', {})}, ensure_ascii=False)}\n\n"
+        yield f"event: progress\ndata: {json.dumps({'phase':'fact_collection', 'status':'completed', 'message':'已完成受控事实采集与范围校验。'}, ensure_ascii=False)}\n\n"
+        yield f"event: progress\ndata: {json.dumps({'phase':'benchmark', 'status':'active', 'message':'正在建立可用周期与同范围基准。'}, ensure_ascii=False)}\n\n"
+        for item in analyze_stream(context):
+            data = item['data']
+            if item['event'] == 'meta':
+                yield f"event: progress\ndata: {json.dumps({'phase':'benchmark', 'status':'completed', 'message':'已完成范围基准整理。'}, ensure_ascii=False)}\n\n"
+                yield f"event: progress\ndata: {json.dumps({'phase':'model_synthesis', 'status':'active', 'message':'正在基于受控事实生成解读。'}, ensure_ascii=False)}\n\n"
+            if item['event'] == 'complete':
+                data = {**data, 'facts':context['facts'], 'routes':context['intent_routes'], 'labels':context['route_trace'], 'scope':context['scope']}
+                yield f"event: progress\ndata: {json.dumps({'phase':'model_synthesis', 'status':'completed', 'message':'已完成事实综合与边界校验。'}, ensure_ascii=False)}\n\n"
+            yield f"event: {item['event']}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+    return Response(stream_with_context(event_stream()), mimetype='text/event-stream', headers={'Cache-Control':'no-cache', 'X-Accel-Buffering':'no'})
+
+@app.post('/api/stella-research/save')
+def stella_research_save():
+    payload = request.get_json(silent=True) or {}
+    question = str(payload.get('question') or '').strip()
+    answer = str(payload.get('analysis') or '').strip()
+    if not question or not answer:
+        return jsonify({'error':'需要问题和已完成的分析，才能加入知识源。'}), 400
+    if len(answer) > 12000:
+        return jsonify({'error':'分析内容超出知识存档上限。'}), 400
+    try:
+        context = stella_research_request({**payload, 'question':question, 'history':[]})
+    except (ValueError, subprocess.CalledProcessError) as error:
+        return jsonify({'error':str(error)[:240]}), 400
+    request_id = str(payload.get('request_id') or '')[:120]
+    content = '\n'.join([
+        f"研究问题：{question}", f"事实路由：{'、'.join(context['route_trace'])}",
+        f"数据范围：{json.dumps(context['scope'], ensure_ascii=False)}", f"事实依据：{json.dumps(context['facts'], ensure_ascii=False)}",
+        f"智能解读：{answer}", f"数据边界：{context['data_boundary']}",
+    ])
+    document = make_document('stella_research', '星图智研 · ' + stella_question_title(question), content,
+        {'category':'星图智研分析', 'intent_routes':context['intent_routes'], 'scope':context['scope'], 'request_id':request_id,
+         'model':model_settings().get('model',''), 'saved_by':'user_confirmation'},
+        'stella_research:' + (request_id or uuid.uuid4().hex), stable=True)
+    save_knowledge_documents([document])
+    return jsonify({'status':'saved', 'knowledge_id':document['knowledge_id'], 'message':'分析已作为可检索知识加入知识源。'})
 
 @app.get("/api/sa-rankings")
 def sa_ranking_data():

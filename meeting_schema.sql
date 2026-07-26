@@ -314,6 +314,11 @@ END $$;
 ALTER TABLE knowledge_documents DROP CONSTRAINT IF EXISTS knowledge_documents_source_type_check;
 ALTER TABLE knowledge_documents ADD CONSTRAINT knowledge_documents_source_type_check CHECK (source_type IN ('cmmi3_professional','knowledge_asset','communication','delivery_efficiency','user_url','user_file','user_text','user_voice','ops_ticket_b','ops_ticket_c','devops_ticket','cab_release'));
 
+-- User-confirmed conversational research is retained as a separate source so
+-- it can be retrieved with its route, data scope and model request boundary.
+ALTER TABLE knowledge_documents DROP CONSTRAINT IF EXISTS knowledge_documents_source_type_check;
+ALTER TABLE knowledge_documents ADD CONSTRAINT knowledge_documents_source_type_check CHECK (source_type IN ('cmmi3_professional','knowledge_asset','communication','delivery_efficiency','user_url','user_file','user_text','user_voice','ops_ticket_b','ops_ticket_c','devops_ticket','cab_release','stella_research'));
+
 -- CAB change-management release records are a separate governance source from Jira DevOps tickets.
 CREATE TABLE IF NOT EXISTS cab_release_tickets (
     release_id text PRIMARY KEY,

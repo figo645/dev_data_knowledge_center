@@ -13,7 +13,7 @@
     { id:'process', label:'协作与过程治理', items:[['/meetings','会议治理'],['/knowledge-assets','产出物质量'],['/cmmi-assessment','CMMI 过程观察']] },
     { id:'delivery', label:'研发效能洞察', items:[['/delivery-efficiency','交付效能'],['/comparison','横向排名'],['/sa-rankings','SA 效能'],['/workforce/teams','团队容量']] },
     { id:'operations', label:'运行与发布治理', items:[['/ops-tickets','运维工单'],['/devops-tickets','DevOps 工单'],['/cab-releases','发布治理']] },
-    { id:'knowledge', label:'知识与智能体', items:[['/knowledge-graph','知识图谱'],['/ai-admin?panel=workflows','智能体工作流']] },
+    { id:'knowledge', label:'知识与智能体', items:[['/stella-research','星图智研'],['/knowledge-graph','知识图谱'],['/ai-admin?panel=workflows','智能体工作流']] },
     { id:'organization', label:'组织与账户基线', items:[['/workforce','人员与变动'],['/workforce/accounts','账户与导入']] },
     { id:'control', label:'系统控制', items:[['/ai-admin?panel=models','模型配置'],['/ai-admin?panel=queues','队列监视'],['/ai-admin?panel=tokens','Token 监视']] },
   ];

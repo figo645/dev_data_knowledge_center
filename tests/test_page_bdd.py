@@ -63,7 +63,7 @@ def test_given_any_workspace_when_the_navigation_is_loaded_then_the_user_sees_a_
     assert '.sidebar{position:static!important;height:auto!important;align-self:start}' in styles
     assert '.grouped-navigation .nav-item{position:relative;padding:7px 10px 7px 20px;font-size:12px}' in styles
     assert "{ id:'pmo', label:'PMO 指挥台', items:[['/pmo-command','项目状态'],['/risk-actions','风险与行动']] }" in navigation
-    assert "{ id:'knowledge', label:'知识与智能体', items:[['/knowledge-graph','知识图谱'],['/ai-admin?panel=workflows','智能体工作流']] }" in navigation
+    assert "{ id:'knowledge', label:'知识与智能体', items:[['/stella-research','星图智研'],['/knowledge-graph','知识图谱'],['/ai-admin?panel=workflows','智能体工作流']] }" in navigation
     assert "{ id:'operations', label:'运行与发布治理', items:[['/ops-tickets','运维工单'],['/devops-tickets','DevOps 工单'],['/cab-releases','发布治理']] }" in navigation
 
 
