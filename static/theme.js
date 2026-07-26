@@ -7,37 +7,39 @@
   const key = 'delivery-analytics-theme';
   const theme = localStorage.getItem(key) || document.body.dataset.defaultTheme || 'light';
   document.body.dataset.theme = theme;
+  const navGroups = [
+    { id:'overview', label:'平台总览', items:[['/','星图总览']] },
+    { id:'delivery', label:'交付效能', items:[['/delivery-efficiency','交付效能看板'],['/comparison','横向排名'],['/sa-rankings','SA 效能排名']] },
+    { id:'governance', label:'组织治理', items:[['/workforce','人员与变动'],['/workforce/teams','团队容量'],['/workforce/accounts','账户与导入'],['/meetings','沟通管理'],['/knowledge-assets','产出物'],['/cmmi-assessment','CMMI 流程评估']] },
+    { id:'knowledge', label:'知识管理', items:[['/knowledge-graph','知识图谱']] },
+    { id:'operations', label:'运行治理', items:[['/ops-tickets','运维工单'],['/devops-tickets','DevOps 工单'],['/cab-releases','发布治理']] },
+    { id:'control', label:'系统控制', items:[['/ai-admin?panel=models','模型配置'],['/ai-admin?panel=queues','队列监视'],['/ai-admin?panel=tokens','Token 监视'],['/ai-admin?panel=workflows','智能体工作流']] },
+  ];
+  const current = window.location.pathname + window.location.search;
+  const navStateKey = 'stella-navigation-groups';
+  let collapsed = {};
+  try { collapsed = JSON.parse(localStorage.getItem(navStateKey) || '{}'); } catch (_) { collapsed = {}; }
   document.querySelectorAll('.sidebar nav').forEach((nav) => {
-    if (nav.querySelector('a[href="/workforce"]')) return;
-    const link = document.createElement('a');
-    link.className = 'nav-item'; link.href = '/workforce'; link.textContent = '员工与账户';
-    if (window.location.pathname === '/workforce') { link.classList.add('active'); link.setAttribute('aria-current', 'page'); }
-    const saLink = nav.querySelector('a[href="/sa-rankings"]');
-    saLink ? saLink.insertAdjacentElement('afterend', link) : nav.append(link);
-  });
-  document.querySelectorAll('.sidebar nav').forEach((nav) => {
-    if (nav.querySelector('a[href="/ops-tickets"]')) return;
-    const link = document.createElement('a');
-    link.className = 'nav-item'; link.href = '/ops-tickets'; link.textContent = '运维工单';
-    if (window.location.pathname === '/ops-tickets') { link.classList.add('active'); link.setAttribute('aria-current', 'page'); }
-    const assetLink = nav.querySelector('a[href="/knowledge-assets"]');
-    assetLink ? assetLink.insertAdjacentElement('afterend', link) : nav.append(link);
-  });
-  document.querySelectorAll('.sidebar nav').forEach((nav) => {
-    if (nav.querySelector('a[href="/devops-tickets"]')) return;
-    const link = document.createElement('a');
-    link.className = 'nav-item'; link.href = '/devops-tickets'; link.textContent = 'DevOps 工单';
-    if (window.location.pathname === '/devops-tickets') { link.classList.add('active'); link.setAttribute('aria-current', 'page'); }
-    const opsLink = nav.querySelector('a[href="/ops-tickets"]');
-    opsLink ? opsLink.insertAdjacentElement('afterend', link) : nav.append(link);
-  });
-  document.querySelectorAll('.sidebar nav').forEach((nav) => {
-    if (nav.querySelector('a[href="/cab-releases"]')) return;
-    const link = document.createElement('a');
-    link.className = 'nav-item'; link.href = '/cab-releases'; link.textContent = 'DevOps 发布治理';
-    if (window.location.pathname === '/cab-releases') { link.classList.add('active'); link.setAttribute('aria-current', 'page'); }
-    const devopsLink = nav.querySelector('a[href="/devops-tickets"]');
-    devopsLink ? devopsLink.insertAdjacentElement('afterend', link) : nav.append(link);
+    nav.classList.add('grouped-navigation');
+    nav.replaceChildren(...navGroups.map((group) => {
+      const isDefaultAdmin = (href) => href === '/ai-admin?panel=models' && window.location.pathname === '/ai-admin' && !window.location.search;
+      const active = group.items.some(([href]) => href === current || (!window.location.search && href === window.location.pathname) || isDefaultAdmin(href));
+      const section = document.createElement('section'); section.className = 'nav-group'; section.dataset.group = group.id;
+      const toggle = document.createElement('button'); toggle.type = 'button'; toggle.className = 'nav-group-toggle'; toggle.textContent = group.label;
+      const initiallyOpen = active || collapsed[group.id] === false;
+      toggle.setAttribute('aria-expanded', String(initiallyOpen));
+      const links = document.createElement('div'); links.className = 'nav-subitems';
+      const render = (open) => { section.classList.toggle('is-collapsed', !open); toggle.setAttribute('aria-expanded', String(open)); };
+      render(initiallyOpen);
+      toggle.addEventListener('click', () => { const open = section.classList.contains('is-collapsed'); collapsed[group.id] = !open; localStorage.setItem(navStateKey, JSON.stringify(collapsed)); render(open); });
+      group.items.forEach(([href, label]) => {
+        const link = document.createElement('a'); link.className = 'nav-item'; link.href = href; link.textContent = label;
+        const isCurrent = href === current || (!window.location.search && href === window.location.pathname) || isDefaultAdmin(href);
+        if (isCurrent) { link.classList.add('active'); link.setAttribute('aria-current', 'page'); }
+        links.append(link);
+      });
+      section.append(toggle, links); return section;
+    }));
   });
   document.querySelectorAll('[data-theme-choice]').forEach((button) => {
     button.classList.toggle('active', button.dataset.themeChoice === theme);

@@ -10,10 +10,13 @@ import app as web_app
 
 
 PAGES = {
-    '/': {'title': '交付效能看板', 'script': 'dashboard.js'},
+    '/': {'title': '星图总览', 'script': 'theme.js'},
+    '/delivery-efficiency': {'title': '交付效能看板', 'script': 'dashboard.js'},
     '/comparison': {'title': '横向排名', 'script': 'comparison.js'},
     '/sa-rankings': {'title': 'SA 效能排名', 'script': 'sa_rankings.js'},
-    '/workforce': {'title': '员工与账户管理', 'script': 'workforce.js'},
+    '/workforce': {'title': '人员与变动', 'script': 'workforce.js'},
+    '/workforce/teams': {'title': '团队容量', 'script': 'workforce.js'},
+    '/workforce/accounts': {'title': '账户与导入', 'script': 'workforce.js'},
     '/meetings': {'title': '沟通管理', 'script': 'meetings.js'},
     '/knowledge-assets': {'title': '产出物', 'script': 'knowledge_assets.js'},
     '/knowledge-graph': {'title': '知识图谱', 'script': 'knowledge_graph.js'},
@@ -25,8 +28,8 @@ PAGES = {
 }
 
 NAVIGATION_ROUTES = (
-    '/', '/comparison', '/sa-rankings', '/meetings', '/knowledge-assets',
-    '/knowledge-graph', '/cmmi-assessment', '/ai-admin',
+    '/', '/delivery-efficiency', '/comparison', '/sa-rankings', '/meetings', '/knowledge-assets',
+    '/knowledge-graph', '/cmmi-assessment',
 )
 
 
@@ -40,14 +43,61 @@ def test_given_an_operational_workspace_page_when_it_uses_a_hero_then_the_title_
         assert 'theme.css' in body
 
 
+def test_given_any_workspace_when_the_navigation_is_loaded_then_the_user_sees_a_persistent_two_level_information_architecture():
+    navigation = (ROOT / 'static' / 'theme.js').read_text()
+    styles = (ROOT / 'static' / 'theme.css').read_text()
+
+    for group in ('平台总览', '交付效能', '组织治理', '知识管理', '运行治理', '系统控制'):
+        assert f"label:'{group}'" in navigation
+    for route in ('/workforce', '/workforce/teams', '/workforce/accounts', '/ops-tickets', '/devops-tickets', '/cab-releases'):
+        assert f"['{route}'" in navigation
+    for panel in ('models', 'queues', 'tokens', 'workflows'):
+        assert f"/ai-admin?panel={panel}" in navigation
+    assert "Stella 总览" not in navigation
+    assert "const isDefaultAdmin" in navigation
+    assert "localStorage.setItem(navStateKey" in navigation
+    assert 'const initiallyOpen = active || collapsed[group.id] === false' in navigation
+    assert '.nav-group.is-collapsed .nav-subitems' in styles
+    assert '.sidebar{position:static!important;height:auto!important;align-self:start}' in styles
+    assert '.grouped-navigation .nav-item{position:relative;padding:7px 10px 7px 20px;font-size:12px}' in styles
+    assert "{ id:'knowledge', label:'知识管理', items:[['/knowledge-graph','知识图谱']] }" in navigation
+    assert "{ id:'operations', label:'运行治理', items:[['/ops-tickets','运维工单'],['/devops-tickets','DevOps 工单'],['/cab-releases','发布治理']] }" in navigation
+
+
+def test_given_a_system_control_subpage_when_it_is_opened_then_only_its_matching_operational_panel_is_shown():
+    page = (ROOT / 'templates' / 'ai_admin.html').read_text()
+    source = (ROOT / 'static' / 'ai_admin.js').read_text()
+
+    for panel in ('models', 'queues', 'tokens', 'workflows'):
+        assert f'data-admin-panel="{panel}"' in page
+        assert f"{panel}: ['" in source
+    assert "new URLSearchParams(window.location.search).get('panel')" in source
+    assert "section.hidden = selected !== 'overview' && section.dataset.adminPanel !== selected" in source
+    assert "selectedPanel === 'queues'" in source
+
+
 def test_given_a_workspace_page_when_the_brand_is_rendered_then_stella_is_the_product_and_agent_identity():
     for route in PAGES:
         body = web_app.app.test_client().get(route).get_data(as_text=True)
         assert '<strong class="brand-primary">星图</strong><span class="brand-secondary">Stella <i class="brand-mark" aria-hidden="true">*</i></span>' in body
         assert 'AI 管理中心' not in body
         assert '<span>JIRA</span>' not in body
-    dashboard = web_app.app.test_client().get('/').get_data(as_text=True)
-    assert 'STELLA DELIVERY INTELLIGENCE' in dashboard
+    overview = web_app.app.test_client().get('/').get_data(as_text=True)
+    assert 'STELLA ORGANIZATIONAL INTELLIGENCE' in overview
+
+
+def test_given_a_user_opens_the_homepage_when_the_stella_constellation_is_rendered_then_every_capability_node_is_a_direct_workspace_link():
+    page = (ROOT / 'templates' / 'stella_overview.html').read_text()
+    styles = (ROOT / 'static' / 'stella_overview.css').read_text()
+
+    assert 'Stella 平台能力架构图' in page
+    for target in ('/delivery-efficiency', '/comparison', '/meetings', '/knowledge-graph', '/ops-tickets', '/ai-admin?panel=workflows'):
+        assert f'href="{target}"' in page
+    assert 'CAPABILITY CONSTELLATION' in page and '从指标汇报走向组织学习' in page
+    assert '.constellation-node:focus-visible' in styles
+    assert "grid-template-areas:'delivery . ranking' 'governance center agents' 'knowledge . operations'" in styles
+    assert '.orbit-line{display:none}' in styles
+    assert 'linear-gradient' not in styles
 
 
 def test_given_the_workforce_management_page_when_opened_then_people_team_account_and_movement_views_are_available():
@@ -56,10 +106,24 @@ def test_given_the_workforce_management_page_when_opened_then_people_team_accoun
     backend = (ROOT / 'app.py').read_text()
     navigation = (ROOT / 'static' / 'theme.js').read_text()
 
-    assert '人员变化趋势' in page and '团队人员分布' in page and '人员、团队与账户' in page
+    assert '人员变化趋势' in page and '团队人员分布' in page and '人员快照' in page
     assert 'trendChart' in source and 'teamChart' in source and '/api/workforce?' in source
     assert "@app.get('/api/workforce')" in backend
-    assert "a[href=\"/workforce\"]" in navigation
+    assert "['/workforce','人员与变动']" in navigation
+    assert "['/workforce/teams','团队容量']" in navigation
+    assert "['/workforce/accounts','账户与导入']" in navigation
+
+
+def test_given_workforce_governance_when_a_user_selects_a_subworkspace_then_only_the_relevant_operational_surface_is_rendered():
+    page = (ROOT / 'templates' / 'workforce.html').read_text()
+    source = (ROOT / 'static' / 'workforce.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+
+    assert "@app.get('/workforce/teams')" in backend and "@app.get('/workforce/accounts')" in backend
+    assert "{% if view == 'people' %}" in page and "{% elif view == 'teams' %}" in page
+    assert '人员快照' in page and '团队人员分布' in page and '人员与账户数据导入' in page
+    assert "const trendChart = trendElement ? echarts.init(trendElement) : null" in source
+    assert "if (byId('import-history-rows')) loadHistory()" in source
 
 
 def test_given_monthly_delivery_signals_when_workforce_is_simulated_then_capacity_and_visible_team_metrics_share_the_same_team_period_key():
@@ -160,8 +224,9 @@ def test_given_a_workspace_page_when_a_user_opens_it_then_the_full_application_s
     assert 'data-theme-choice="dark"' in body
     assert 'href="/ai-admin"' in body
     assert expectation['script'] in body
+    navigation = (ROOT / 'static' / 'theme.js').read_text()
     for navigation_route in NAVIGATION_ROUTES:
-        assert f'href="{navigation_route}"' in body
+        assert f"['{navigation_route}'" in navigation
 
 
 def test_given_the_delivery_dashboard_when_the_governance_api_is_missing_then_primary_metrics_remain_the_required_render_path():
@@ -230,6 +295,49 @@ def test_given_a_stale_or_incomplete_cmmi_batch_when_polled_then_the_button_is_r
     assert '批次任务不完整' in backend
 
 
+def test_given_an_admin_operator_when_opening_stella_control_plane_then_queue_token_workflow_and_model_controls_are_explainable_and_actionable():
+    page = (ROOT / 'templates' / 'ai_admin.html').read_text()
+    source = (ROOT / 'static' / 'ai_admin.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+
+    assert '队列系统监视' in page and 'Token 消耗与调用审计' in page and '智能体工作流中心' in page and '大模型配置' in page
+    assert 'id="queue-rows"' in page and 'id="usage-feature-chart"' in page and 'id="usage-daily-chart"' in page
+    assert 'id="model-profile-dialog"' in page and 'id="workflow-dialog"' in page
+    assert '/api/admin/queues' in source and 'queueAction' in source and 'window.setInterval(loadQueues,5000)' in source
+    assert 'showWorkflow' in source and '/api/admin/agent-workflows/' in source
+    assert "@app.get('/api/admin/queues')" in backend
+    assert "@app.post('/api/admin/queues/<queue_type>/<job_id>/<action>')" in backend
+    assert "@app.get('/api/admin/agent-workflows/<workflow_id>')" in backend
+    assert "'knowledge_ingestion'" in backend and "'knowledge_relationship_rebuild'" in backend and "'cmmi_pa_screening'" in backend
+
+
+def test_given_token_audit_records_when_an_admin_views_usage_then_they_are_grouped_by_feature_and_new_calls_are_attributed_to_the_correct_workflow():
+    backend = (ROOT / 'app.py').read_text()
+    insights = (ROOT / 'llm_insights.py').read_text()
+    audit = (ROOT / 'ai_audit.py').read_text()
+
+    assert 'GROUP BY 1 ORDER BY tokens DESC, feature_code' in backend
+    assert "'knowledge_relationship_rebuild':'knowledge_relationship_rebuild'" in insights
+    assert "'meeting_cmmi':'cmmi_pa_screening'" in insights
+    assert "workflow_map" in audit and "'cmmi_pa_screening'" in audit
+
+
+def test_given_a_model_profile_when_its_secret_is_saved_then_the_admin_receives_only_non_secret_profile_metadata(tmp_path, monkeypatch):
+    import llm_insights
+    config_path = tmp_path / 'llm_config.json'
+    monkeypatch.setenv('LLM_CONFIG_PATH', str(config_path))
+    monkeypatch.delenv('LLM_MODEL', raising=False)
+    monkeypatch.delenv('LLM_BASE_URL', raising=False)
+    monkeypatch.delenv('LLM_API_KEY', raising=False)
+
+    settings = llm_insights.save_model_profile({'id':'gemma_prod','name':'Gemma 生产','model':'gemma4:31b-it-q8_0','base_url':'http://model/api','api_key':'super-secret','activate':True})
+
+    assert settings['model'] == 'gemma4:31b-it-q8_0'
+    assert settings['profiles'][0]['has_api_key'] is True
+    assert 'api_key' not in settings['profiles'][0]
+    assert 'super-secret' not in str(settings)
+
+
 def test_given_a_cmmi_batch_when_created_then_all_period_jobs_are_persisted_before_the_worker_starts(monkeypatch):
     statements = []
 
@@ -253,6 +361,32 @@ def test_given_a_cmmi_batch_when_created_then_all_period_jobs_are_persisted_befo
     assert len(statements) == 2
     assert 'BEGIN;' in statements[1] and 'COMMIT;' in statements[1]
     assert 'INSERT INTO meeting_cmmi_assessment_jobs' in statements[1]
+
+
+def test_given_a_flask_restart_when_a_cmmi_batch_has_persisted_queued_work_then_the_worker_restores_only_active_jobs(monkeypatch):
+    """BDD: a queued monthly PA screening survives a process restart."""
+    statements = []
+
+    def fixture_query(sql):
+        statements.append(sql)
+        return [{'job_id': 'cmmi_waiting_1'}, {'job_id': 'cmmi_waiting_2'}]
+
+    class Queue:
+        def __init__(self): self.items = []
+        def put(self, value): self.items.append(value)
+
+    queue = Queue()
+    monkeypatch.setattr(web_app, 'query', fixture_query)
+    monkeypatch.setattr(web_app, 'CMMI_JOB_QUEUE', queue)
+    monkeypatch.setattr(web_app, 'CMMI_WORKER_STARTED', True)
+
+    recovered = web_app.recover_pending_cmmi_jobs()
+
+    assert recovered == 2
+    assert queue.items == ['cmmi_waiting_1', 'cmmi_waiting_2']
+    assert "j.status='running'" in statements[0]
+    assert "j.status='queued'" in statements[2]
+    assert "'cancelled'" in statements[2]
 
 
 def test_given_the_cross_team_ranking_when_a_user_compares_teams_then_delivery_communication_and_cmmi_observations_share_one_view():
@@ -437,10 +571,39 @@ def test_given_system_knowledge_when_relation_rebuild_is_requested_then_stella_j
     prompt = (ROOT / 'llm_insights.py').read_text()
 
     assert 'AI 重组语义关系' in page
-    assert '/api/knowledge-graph/rebuild-relations' in source
+    assert '/api/knowledge-graph/relation-jobs' in source
     assert 'knowledge_relationship_rebuild' in backend and 'knowledge_relationship_rebuild' in prompt
     assert 'to_knowledge_id' in schema and 'confidence' in schema and "method='llm'" in backend
     assert "ON CONFLICT (knowledge_id) DO UPDATE" in backend
+
+
+def test_given_ai_relation_rebuild_when_started_then_progress_is_persisted_and_recovered_from_a_background_job():
+    backend = (ROOT / 'app.py').read_text()
+    schema = (ROOT / 'meeting_schema.sql').read_text()
+    source = (ROOT / 'static' / 'knowledge_graph.js').read_text()
+    styles = (ROOT / 'static' / 'knowledge_graph.css').read_text()
+    assert 'CREATE TABLE IF NOT EXISTS knowledge_relation_jobs' in schema
+    assert 'KNOWLEDGE_RELATION_QUEUE' in backend and 'knowledge_relation_worker' in backend
+    assert "@app.post('/api/knowledge-graph/relation-jobs')" in backend
+    assert "@app.get('/api/knowledge-graph/relation-jobs/latest')" in backend
+    assert 'relation-progress-bar' in source and 'pollRelationJob' in source
+    assert '.relation-progress' in styles
+
+
+def test_given_a_knowledge_document_when_viewed_then_the_user_can_open_its_full_content_or_delete_it_from_the_retrieval_workbench():
+    page = (ROOT / 'templates' / 'knowledge_graph.html').read_text()
+    source = (ROOT / 'static' / 'knowledge_graph.js').read_text()
+    styles = (ROOT / 'static' / 'knowledge_graph.css').read_text()
+    backend = (ROOT / 'app.py').read_text()
+
+    assert 'id="knowledge-tree"' not in page and 'id="knowledge-detail"' in page
+    assert 'id="knowledge-search"' in page and 'id="source-facets"' in page
+    assert 'id="delete-knowledge"' in page
+    assert 'function renderFacets' in source and 'function openKnowledge' in source
+    assert "method:'DELETE'" in source and '/api/knowledge-graph/documents/' in source
+    assert "@app.delete('/api/knowledge-graph/documents/<knowledge_id>')" in backend
+    assert 'DELETE FROM knowledge_graph_edges WHERE from_knowledge_id' in backend
+    assert '.knowledge-workbench' in styles and '.knowledge-detail' in styles
 
 
 def test_given_a_c_or_b_endpoint_when_ops_data_is_requested_then_eav_trend_and_fact_breakdowns_share_that_endpoint_scope(monkeypatch):

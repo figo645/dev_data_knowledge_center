@@ -1,132 +1,138 @@
 const fmt = new Intl.NumberFormat('zh-CN');
 const byId = (id) => document.getElementById(id);
+const charts = {};
+let queueTimer;
+let modelProfiles = [];
+const adminPanel = new URLSearchParams(window.location.search).get('panel') || 'models';
+const panelCopy = {
+  models: ['模型配置', '管理模型连接、活动配置与 CMMI 目标等级。'],
+  queues: ['队列监视', '查看并处理持续运行的 CMMI、知识刷新与知识关系任务。'],
+  tokens: ['Token 监视', '聚合模型调用消耗、耗时与异常，支持日常容量观察。'],
+  workflows: ['智能体工作流', '检查每个 AI 工作流的节点边界、运行记录与配置。'],
+};
 
-function esc(value) {
-  return String(value ?? '').replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]));
-}
+function esc(value) { return String(value ?? '').replace(/[&<>"']/g, (character) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[character])); }
+function setMessage(id, text, state = '') { const node = byId(id); node.textContent = text; node.dataset.state = state; }
+function chart(id) { if (charts[id]) charts[id].dispose(); charts[id] = echarts.init(byId(id)); return charts[id]; }
+function theme() { return getChartThemeTokens(); }
+function queuePercent(item) { if (Number.isFinite(Number(item.progress))) return Number(item.progress); const total = Number(item.total_count || 0); return total ? Math.round(Number(item.completed_count || 0) / total * 100) : 0; }
+function statusText(status) { return ({queued:'排队中',running:'运行中',completed:'已完成',failed:'失败',cancelled:'已停止'})[status] || status; }
+function featureLabel(name) { return ({chart_insight:'图表智能解读',cmmi_pa_screening:'CMMI PA 初筛',knowledge_ingestion:'知识入库',knowledge_relationship_rebuild:'知识关系重组'})[name] || name; }
+function duration(value) { const ms = Number(value || 0); if (ms < 1000) return `${fmt.format(ms)} ms`; if (ms < 60000) return `${(ms / 1000).toFixed(1)} s`; return `${Math.floor(ms / 60000)}m ${((ms % 60000) / 1000).toFixed(1)}s`; }
+function dateTime(value) { const text = String(value || ''); const [day, rest] = text.split(' '); return `<time datetime="${esc(text)}"><strong>${esc(day || '--')}</strong><span>${esc((rest || '').slice(0, 8))}</span></time>`; }
+function featureChip(name) { return `<span class="feature-chip">${esc(featureLabel(name))}</span>`; }
+function statusPill(status) { const kind = status === 'success' ? 'success' : status === 'fallback' ? 'fallback' : 'failed'; const label = status === 'success' ? '成功' : status === 'fallback' ? '降级' : status; return `<span class="audit-status ${kind}">${esc(label)}</span>`; }
 
 function renderHealth(health) {
   byId('model-name').textContent = `模型：${health.model || '--'}`;
   byId('model-endpoint').textContent = `服务：${health.base_url || '--'}`;
   const last = health.last_inference;
   byId('model-last-run').textContent = last ? `最近推理：${last.status} · ${last.latency_ms} ms` : '最近推理：暂无记录';
-  const message = byId('model-health-message');
-  const statusText = { reachable: '服务可达', registry_unavailable: '模型注册信息不可用', not_configured: '未配置 API Key' }[health.status] || '检查中';
-  const modelText = health.model_available === true ? '，目标模型已注册' : health.model_available === false ? '，目标模型未在服务注册表中' : '';
-  message.dataset.state = health.status || '';
-  message.textContent = `${statusText}${modelText}${health.latency_ms ? ` · ${health.latency_ms} ms` : ''}${health.message ? ` · ${health.message}` : ''}`;
+  const labels = { reachable:'服务可达',registry_unavailable:'模型注册不可用',not_configured:'未配置 API Key' };
+  setMessage('model-health-message', `${labels[health.status] || '检查中'}${health.model_available === true ? ' · 目标模型已注册' : health.model_available === false ? ' · 目标模型未注册' : ''}${health.latency_ms ? ` · ${health.latency_ms} ms` : ''}${health.message ? ` · ${health.message}` : ''}`, health.status === 'reachable' ? 'reachable' : health.status === 'registry_unavailable' ? 'unreachable' : '');
 }
 
 function renderModelConfig(config) {
-  const select = byId('model-select');
-  select.replaceChildren(...config.available_models.map((model) => new Option(model, model, false, model === config.model)));
-  select.disabled = Boolean(config.managed_by_environment);
-  byId('save-model').disabled = Boolean(config.managed_by_environment);
-  byId('model-config-endpoint').textContent = `服务：${config.base_url || '--'}`;
-  const message = byId('model-config-message');
-  message.dataset.state = config.managed_by_environment ? 'not_configured' : '';
-  message.textContent = config.managed_by_environment ? '模型由服务器环境变量管理，页面配置已锁定。' : '保存后，新的智能解读请求将使用所选模型。';
+  const root = byId('model-profiles');
+  modelProfiles = config.profiles || [];
+  if (config.managed_by_environment) setMessage('model-config-message', '模型连接由服务器环境变量管理，页面配置仅可查看。', '');
+  else setMessage('model-config-message', '选择活动配置后，后续智能解读会立即使用其模型与服务地址。', '');
+  root.replaceChildren(...(config.profiles || []).map((profile) => {
+    const card = document.createElement('article'); card.className = `model-profile${profile.active ? ' active' : ''}`;
+    card.innerHTML = `<h3>${esc(profile.name)}</h3><p>${esc(profile.model)}</p><p>${esc(profile.base_url)}</p><span class="profile-status">${profile.active ? '当前活动配置' : profile.has_api_key ? '密钥已配置' : '未配置 API Key'}</span>`;
+    const actions = document.createElement('div'); actions.className = 'profile-actions';
+    const edit = document.createElement('button'); edit.type = 'button'; edit.textContent = '编辑'; edit.disabled = Boolean(config.managed_by_environment); edit.onclick = () => openProfileDialog(profile); actions.append(edit);
+    if (!profile.active) { const activate = document.createElement('button'); activate.type = 'button'; activate.textContent = '设为活动'; activate.disabled = Boolean(config.managed_by_environment); activate.onclick = () => updateProfile('activate_profile', profile.id); actions.append(activate); }
+    const remove = document.createElement('button'); remove.type = 'button'; remove.textContent = '删除'; remove.className = 'delete'; remove.disabled = Boolean(config.managed_by_environment) || (config.profiles || []).length < 2; remove.onclick = () => { if (window.confirm(`删除模型配置“${profile.name}”？此操作不会删除既有 Token 审计。`)) updateProfile('delete_profile', profile.id); }; actions.append(remove);
+    card.append(actions); return card;
+  }));
+  byId('open-model-profile').disabled = Boolean(config.managed_by_environment);
 }
 
-async function loadModelConfig() {
-  const response = await fetch('/api/admin/model-config');
-  if (!response.ok) throw new Error('模型配置加载失败');
-  renderModelConfig(await response.json());
+async function loadModelConfig() { const response = await fetch('/api/admin/model-config'); if (!response.ok) throw new Error('模型配置加载失败'); renderModelConfig(await response.json()); }
+async function updateProfile(action, id) {
+  try { const response = await fetch('/api/admin/model-config', { method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,id}) }); const payload = await response.json(); if (!response.ok) throw new Error(payload.error || '模型配置更新失败'); renderModelConfig(payload); setMessage('model-config-message', action === 'delete_profile' ? '模型配置已删除。' : '活动模型已切换，后续请求将使用新配置。', 'reachable'); }
+  catch (error) { setMessage('model-config-message', error.message, 'error'); }
 }
 
-async function saveModelConfig() {
-  const button = byId('save-model');
-  const message = byId('model-config-message');
-  button.disabled = true;
-  button.textContent = '正在保存…';
-  try {
-    const response = await fetch('/api/admin/model-config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: byId('model-select').value }) });
-    const payload = await response.json();
-    if (!response.ok) throw new Error(payload.error || '模型配置保存失败');
-    renderModelConfig(payload);
-    message.dataset.state = 'reachable';
-    message.textContent = `已切换为 ${payload.model}。新的智能解读请求将立即使用该模型。`;
-  } catch (error) {
-    message.dataset.state = 'registry_unavailable';
-    message.textContent = error.message;
-  } finally {
-    button.disabled = byId('model-select').disabled;
-    button.textContent = '保存模型';
-  }
+async function saveModelProfile(event) {
+  event.preventDefault(); const button = byId('save-model-profile'); button.disabled = true; button.textContent = '正在保存…';
+  const payload = { action:'save_profile', id:byId('profile-id').value.trim(), name:byId('profile-name').value.trim(), model:byId('profile-model').value.trim(), base_url:byId('profile-base-url').value.trim(), api_key:byId('profile-api-key').value, activate:byId('profile-activate').checked };
+  try { const response = await fetch('/api/admin/model-config', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}); const data = await response.json(); if (!response.ok) throw new Error(data.error || '模型配置保存失败'); renderModelConfig(data); byId('model-profile-dialog').close(); event.target.reset(); setMessage('model-config-message', '模型配置已保存。', 'reachable'); }
+  catch (error) { setMessage('model-dialog-message', error.message, 'error'); }
+  finally { button.disabled = false; button.textContent = '保存模型配置'; }
 }
 
-function renderCmmiTarget(config) {
-  byId('cmmi-target-level').value = String(config.target_level);
-  byId('cmmi-target-summary').textContent = `组织目标：CMMI ${config.target_level} 级`;
-  byId('cmmi-target-message').textContent = config.notice || '目标用于过程域要求差距映射。';
+function openProfileDialog(profile = null) {
+  const editing = Boolean(profile);
+  byId('model-dialog-title').textContent = editing ? `编辑模型配置 · ${profile.name}` : '新增模型配置';
+  byId('profile-id').value = profile?.id || ''; byId('profile-id').readOnly = editing;
+  byId('profile-name').value = profile?.name || ''; byId('profile-model').value = profile?.model || ''; byId('profile-base-url').value = profile?.base_url || '';
+  byId('profile-api-key').value = ''; byId('profile-activate').checked = profile?.active ?? true; byId('model-dialog-message').textContent = editing ? 'API Key 留空会保留原有密钥。' : '';
+  byId('model-profile-dialog').showModal();
 }
 
-async function loadCmmiTarget() {
-  const response = await fetch('/api/admin/cmmi-target');
-  if (!response.ok) throw new Error('CMMI 目标加载失败');
-  renderCmmiTarget(await response.json());
+function renderCmmiTarget(config) { byId('cmmi-target-level').value = String(config.target_level); setMessage('cmmi-target-message', config.notice || '目标用于过程域要求差距映射。'); }
+async function loadCmmiTarget() { const response = await fetch('/api/admin/cmmi-target'); if (!response.ok) throw new Error('CMMI 目标加载失败'); renderCmmiTarget(await response.json()); }
+async function saveCmmiTarget() { const button = byId('save-cmmi-target'); button.disabled = true; try { const response = await fetch('/api/admin/cmmi-target',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target_level:Number(byId('cmmi-target-level').value)})}); const data = await response.json(); if (!response.ok) throw new Error(data.error || 'CMMI 目标保存失败'); renderCmmiTarget(data); setMessage('cmmi-target-message', `已设定为 CMMI ${data.target_level} 级目标。`, 'reachable'); } catch (error) { setMessage('cmmi-target-message', error.message, 'error'); } finally { button.disabled = false; } }
+async function checkModel() { const button=byId('check-model'); button.disabled=true; button.textContent='正在检查…'; try { const response=await fetch('/api/admin/model-health',{method:'POST'}); if(!response.ok) throw new Error(`检查请求失败（${response.status}）`); renderHealth(await response.json()); } catch(error) { setMessage('model-health-message', `模型检查失败：${error.message}`,'unreachable'); } finally { button.disabled=false; button.textContent='检查模型服务'; } }
+
+function renderQueues(payload) {
+  byId('queue-active').textContent = fmt.format(payload.summary.active || 0); byId('queue-failed').textContent = fmt.format(payload.summary.failed || 0); byId('queue-items').textContent = fmt.format(payload.summary.items || 0);
+  const root = byId('queue-rows'); const items = payload.items || [];
+  root.innerHTML = items.length ? items.map((item) => { const percent = queuePercent(item); const canRestart = !['queued','running'].includes(item.status); const canDelete = item.queue_type === 'cmmi_batch' || item.status !== 'running'; return `<tr><td><strong>${esc(item.queue_name)}</strong></td><td>${esc(item.scope || '--')}</td><td><span class="queue-status ${esc(item.status)}">${statusText(item.status)}</span></td><td><span class="queue-progress"><i class="queue-track"><i style="width:${percent}%"></i></i>${percent}%</span></td><td>${esc(item.error_message || item.message || '--')}</td><td>${esc(item.created_at || '--')}</td><td><div class="queue-actions"><button type="button" data-queue-action="restart" data-type="${esc(item.queue_type)}" data-id="${esc(item.job_id)}" ${canRestart ? '' : 'disabled'}>重启</button><button type="button" class="delete" data-queue-action="delete" data-type="${esc(item.queue_type)}" data-id="${esc(item.job_id)}" ${canDelete ? '' : 'disabled'}>删除</button></div></td></tr>`; }).join('') : '<tr><td colspan="7">当前没有可监视的持久化队列节点。</td></tr>';
+}
+async function loadQueues() { try { const response=await fetch('/api/admin/queues'); if(!response.ok) throw new Error('队列状态读取失败'); renderQueues(await response.json()); } catch(error) { setMessage('queue-message', error.message,'error'); } }
+async function queueAction(button) { const action=button.dataset.queueAction, type=button.dataset.type, id=button.dataset.id; if(action === 'delete' && !window.confirm('确定删除或停止该队列节点？正在运行的知识任务不可删除。')) return; button.disabled=true; try { const response=await fetch(`/api/admin/queues/${encodeURIComponent(type)}/${encodeURIComponent(id)}/${action}`,{method:'POST'}); const payload=await response.json(); if(!response.ok) throw new Error(payload.error || '队列操作失败'); setMessage('queue-message',payload.message,'reachable'); await loadQueues(); } catch(error) { setMessage('queue-message',error.message,'error'); button.disabled=false; } }
+
+function renderUsage(usage) {
+  byId('feature-rows').closest('.table-wrap').classList.add('token-summary-table');
+  byId('logs').closest('.table-wrap').classList.add('token-audit-table');
+  byId('requests').textContent = fmt.format(usage.summary.requests || 0); byId('tokens').textContent = fmt.format(usage.summary.tokens || 0); byId('latency').textContent = `${fmt.format(usage.summary.latency_ms || 0)} ms`;
+  const colors=theme(); const featureData=usage.features || []; const featureChart=chart('usage-feature-chart'); featureChart.setOption({tooltip:{trigger:'axis',backgroundColor:colors.surface,borderColor:colors.line,textStyle:{color:colors.text}},grid:{left:50,right:18,top:18,bottom:50},xAxis:{type:'category',data:featureData.map((item)=>featureLabel(item.feature_code)),axisLabel:{color:colors.muted,interval:0,rotate:18}},yAxis:{type:'value',axisLabel:{color:colors.muted},splitLine:{lineStyle:{color:colors.chartGrid}}},series:[{type:'bar',data:featureData.map((item)=>Number(item.tokens)),itemStyle:{color:colors.cyan}}]});
+  const daily=usage.daily || []; const dailyChart=chart('usage-daily-chart'); dailyChart.setOption({tooltip:{trigger:'axis',backgroundColor:colors.surface,borderColor:colors.line,textStyle:{color:colors.text}},grid:{left:50,right:18,top:18,bottom:34},xAxis:{type:'category',data:daily.map((item)=>item.day),axisLabel:{color:colors.muted}},yAxis:{type:'value',axisLabel:{color:colors.muted},splitLine:{lineStyle:{color:colors.chartGrid}}},series:[{type:'line',smooth:true,symbol:'circle',symbolSize:6,data:daily.map((item)=>Number(item.tokens)),lineStyle:{color:colors.cyan},itemStyle:{color:colors.cyan},areaStyle:{color:'rgba(88,217,219,.12)'}}]});
+  byId('feature-rows').innerHTML = featureData.length ? featureData.map((item)=>`<tr><td>${featureChip(item.feature_code)}</td><td class="numeric">${fmt.format(item.requests)}</td><td class="numeric">${fmt.format(item.input_tokens)}</td><td class="numeric">${fmt.format(item.output_tokens)}</td><td class="numeric total-token">${fmt.format(item.tokens)}</td><td class="numeric" title="${fmt.format(item.avg_latency_ms || 0)} ms">${duration(item.avg_latency_ms)}</td><td class="numeric ${Number(item.non_success_count) ? 'non-success' : ''}">${fmt.format(item.non_success_count || 0)}</td></tr>`).join('') : '<tr><td colspan="7" class="table-empty">暂无 Token 调用记录</td></tr>';
+  byId('logs').innerHTML = usage.recent?.length ? usage.recent.map((item)=>`<tr><td class="audit-time">${dateTime(item.created_at)}</td><td>${featureChip(item.feature_code)}</td><td><span class="entry-code">${esc(item.entry_point)}</span></td><td><span class="model-chip">${esc(item.model_name || item.model_provider)}</span></td><td class="numeric">${fmt.format(item.input_tokens)}</td><td class="numeric">${fmt.format(item.output_tokens)}</td><td class="numeric total-token">${fmt.format(item.total_tokens)}</td><td class="numeric" title="${fmt.format(item.latency_ms)} ms">${duration(item.latency_ms)}</td><td>${statusPill(item.status)}</td></tr>`).join('') : '<tr><td colspan="9" class="table-empty">暂无模型调用记录</td></tr>';
 }
 
-async function saveCmmiTarget() {
-  const button = byId('save-cmmi-target');
-  button.disabled = true; button.textContent = '正在保存…';
-  try {
-    const response = await fetch('/api/admin/cmmi-target', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target_level: Number(byId('cmmi-target-level').value) }) });
-    const payload = await response.json();
-    if (!response.ok) throw new Error(payload.error || 'CMMI 目标保存失败');
-    renderCmmiTarget(payload);
-    byId('cmmi-target-message').dataset.state = 'reachable';
-    byId('cmmi-target-message').textContent = `已设定为 CMMI ${payload.target_level} 级目标。后续 PA 页面将显示对应要求的证据覆盖与缺口。`;
-  } catch (error) {
-    byId('cmmi-target-message').dataset.state = 'unreachable';
-    byId('cmmi-target-message').textContent = error.message;
-  } finally { button.disabled = false; button.textContent = '保存目标'; }
+function renderWorkflow(workflows) { byId('workflow').innerHTML = (workflows.catalog || []).map((item)=>`<button type="button" class="workflow-card" data-workflow="${esc(item.id)}"><h3>${esc(item.title)}</h3><p>${esc(item.summary)}</p><p class="workflow-nodes">${item.nodes.map((node)=>esc(node.title)).join(' → ')}</p></button>`).join('') || '<p class="empty-state">尚未声明工作流。</p>'; }
+async function showWorkflow(id) { const response=await fetch(`/api/admin/agent-workflows/${encodeURIComponent(id)}`); const payload=await response.json(); if(!response.ok) throw new Error(payload.error || '工作流详情读取失败'); const item=payload.workflow; byId('workflow-dialog-title').textContent=item.title; const nodes=item.nodes.map((node,index)=>`<article class="workflow-node"><h3>${index+1}. ${esc(node.title)}</h3><p>${esc(node.settings)}</p></article>`).join(''); const runs=payload.runs?.length ? `<section class="workflow-runs"><h3>最近运行</h3><ul>${payload.runs.slice(0,8).map((run)=>`<li>${esc(run.created_at)} · ${esc(run.status)} · ${esc(run.elapsed_ms)} ms</li>`).join('')}</ul></section>` : '<section class="workflow-runs"><h3>最近运行</h3><p>暂未记录运行。</p></section>'; byId('workflow-dialog-content').innerHTML=`<p class="workflow-detail-summary">触发方式：${esc(item.trigger)}。${esc(item.summary)}</p><div class="workflow-node-list">${nodes}</div>${runs}`; byId('workflow-dialog').showModal(); }
+
+async function loadAdmin() { const [usageResponse,workflowResponse]=await Promise.all([fetch('/api/admin/llm-usage'),fetch('/api/admin/agent-workflows')]); if(!usageResponse.ok || !workflowResponse.ok) throw new Error('Token 或工作流数据加载失败'); renderUsage(await usageResponse.json()); renderWorkflow(await workflowResponse.json()); }
+
+function configurePanel() {
+  const selected = panelCopy[adminPanel] ? adminPanel : 'overview';
+  document.querySelectorAll('.admin-section[data-admin-panel]').forEach((section) => {
+    section.hidden = selected !== 'overview' && section.dataset.adminPanel !== selected;
+  });
+  if (selected === 'overview') return selected;
+  const [title, intro] = panelCopy[selected];
+  document.querySelector('.hero h1').textContent = title;
+  document.querySelector('.admin-intro').textContent = intro;
+  document.querySelector('.hero > p').textContent = 'STELLA CONTROL PLANE';
+  return selected;
 }
 
-async function checkModel() {
-  const button = byId('check-model');
-  button.disabled = true;
-  button.textContent = '正在检查…';
-  byId('model-health-message').textContent = '正在读取模型服务注册信息…';
-  try {
-    const response = await fetch('/api/admin/model-health', { method: 'POST' });
-    if (!response.ok) throw new Error(`检查请求失败（${response.status}）`);
-    renderHealth(await response.json());
-  } catch (error) {
-    const message = byId('model-health-message');
-    message.dataset.state = 'unreachable';
-    message.textContent = `模型检查失败：${error.message}`;
-  } finally {
-    button.disabled = false;
-    button.textContent = '检查模型服务';
-  }
-}
+byId('check-model').addEventListener('click',checkModel); byId('save-cmmi-target').addEventListener('click',saveCmmiTarget); byId('refresh-queues').addEventListener('click',loadQueues); byId('open-model-profile').addEventListener('click',()=>openProfileDialog()); byId('model-profile-form').addEventListener('submit',saveModelProfile);
+byId('queue-rows').addEventListener('click',(event)=>{const button=event.target.closest('[data-queue-action]'); if(button) queueAction(button);}); byId('workflow').addEventListener('click',(event)=>{const card=event.target.closest('[data-workflow]'); if(card) showWorkflow(card.dataset.workflow).catch((error)=>window.alert(error.message));});
+window.addEventListener('resize',()=>Object.values(charts).forEach((instance)=>instance.resize()));
+window.addEventListener('themechange',()=>{
+  if (adminPanel === 'overview' || adminPanel === 'tokens') loadUsage().catch((error)=>setMessage('model-config-message',error.message,'error'));
+});
 
-function renderWorkflow(workflows) {
-  const catalog = workflows.catalog.map((item) => `<article class="workflow-card"><h3>${esc(item.title)}</h3><p>${esc(item.summary)}</p><p class="workflow-nodes">${item.nodes.map(esc).join(' → ')}</p></article>`).join('');
-  const runs = workflows.runs.slice(0, 8).map((item) => `<article class="workflow-card"><h3>${esc(item.workflow_id)}</h3><p>${esc(item.status)} · ${esc(item.elapsed_ms)} ms · ${esc(item.created_at)}</p></article>`).join('');
-  byId('workflow').innerHTML = catalog + runs || '<p class="empty-state">尚未记录工作流运行。</p>';
-}
+async function loadUsage() { const response = await fetch('/api/admin/llm-usage'); if (!response.ok) throw new Error('Token 数据加载失败'); renderUsage(await response.json()); }
+async function loadWorkflows() { const response = await fetch('/api/admin/agent-workflows'); if (!response.ok) throw new Error('工作流数据加载失败'); renderWorkflow(await response.json()); }
 
-async function loadAdmin() {
-  try {
-    const [usageResponse, workflowResponse] = await Promise.all([fetch('/api/admin/llm-usage'), fetch('/api/admin/agent-workflows')]);
-    if (!usageResponse.ok || !workflowResponse.ok) throw new Error('管理数据加载失败');
-    const [usage, workflows] = await Promise.all([usageResponse.json(), workflowResponse.json()]);
-    byId('requests').textContent = fmt.format(usage.summary.requests || 0);
-    byId('tokens').textContent = fmt.format(usage.summary.tokens || 0);
-    byId('latency').textContent = `${fmt.format(usage.summary.latency_ms || 0)} ms`;
-    const chart = echarts.init(byId('usage-chart'));
-    const theme = getChartThemeTokens(); chart.setOption({ tooltip: { backgroundColor: theme.surface, borderColor: theme.line, textStyle: { color: theme.text } }, grid: { left: 46, right: 20, top: 22, bottom: 45 }, xAxis: { type: 'category', data: usage.models.map((item) => item.model_name || item.model_provider), axisLabel: { color: theme.muted } }, yAxis: { type: 'value', axisLabel: { color: theme.muted }, splitLine: { lineStyle: { color: theme.chartGrid } } }, series: [{ type: 'bar', data: usage.models.map((item) => item.tokens), itemStyle: { color: theme.cyan, borderRadius: [4, 4, 0, 0] } }] });
-    window.addEventListener('resize', () => chart.resize());
-    byId('logs').innerHTML = usage.recent.length ? usage.recent.map((item) => `<tr><td>${esc(item.created_at)}</td><td>${esc(item.entry_point)}</td><td>${esc(item.model_name || item.model_provider)}</td><td>${esc(item.input_tokens)}</td><td>${esc(item.output_tokens)}</td><td>${esc(item.total_tokens)}</td><td>${esc(item.latency_ms)} ms</td><td>${esc(item.status)}</td></tr>`).join('') : '<tr><td colspan="8">暂无模型调用记录</td></tr>';
-    renderWorkflow(workflows);
-  } catch (error) {
-    byId('workflow').innerHTML = `<p class="empty-state">${esc(error.message)}</p>`;
-  }
-}
-
-byId('check-model').addEventListener('click', checkModel);
-byId('save-model').addEventListener('click', saveModelConfig);
-byId('save-cmmi-target').addEventListener('click', saveCmmiTarget);
-Promise.all([loadAdmin(), loadModelConfig(), loadCmmiTarget()]).catch((error) => { byId('model-config-message').textContent = error.message; });
+const selectedPanel = configurePanel();
+const initialLoaders = selectedPanel === 'overview'
+  ? [loadUsage(), loadWorkflows(), loadModelConfig(), loadCmmiTarget(), loadQueues()]
+  : selectedPanel === 'models'
+    ? [loadModelConfig(), loadCmmiTarget()]
+    : selectedPanel === 'queues'
+      ? [loadQueues()]
+      : selectedPanel === 'tokens'
+        ? [loadUsage()]
+        : [loadWorkflows()];
+Promise.all(initialLoaders).catch((error)=>setMessage('model-config-message',error.message,'error'));
+if (selectedPanel === 'overview' || selectedPanel === 'queues') queueTimer=window.setInterval(loadQueues,5000);
+window.addEventListener('beforeunload',()=>window.clearInterval(queueTimer));

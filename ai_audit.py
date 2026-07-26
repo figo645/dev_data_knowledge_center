@@ -10,7 +10,14 @@ def log_usage(feature, provider, model, prompt, output, elapsed, status, entry='
     subprocess.run([PSQL,DB,'-v','ON_ERROR_STOP=1','-c',sql],capture_output=True)
     return rid
 def log_workflow(context, status, elapsed, provider):
-    rid='wf_'+uuid.uuid4().hex; steps=[{'id':'metric_snapshot','status':'done'},{'id':'benchmark','status':'done'},{'id':'model_synthesis','status':status},{'id':'result','status':'done'}]
+    kind=str(context.get('assessment_kind') or '')
+    workflow_map={
+        'meeting_cmmi': ('cmmi_pa_screening', 'cmmi_assessment', [{'id':'evidence_collection','status':'done'},{'id':'pa_gap_mapping','status':'done'},{'id':'expert_reasoning','status':status},{'id':'snapshot_persistence','status':'done'}]),
+        'knowledge_ingestion': ('knowledge_ingestion', 'knowledge_graph', [{'id':'source_parsing','status':'done'},{'id':'structure_extraction','status':status},{'id':'vector_indexing','status':'done'}]),
+        'knowledge_relationship_rebuild': ('knowledge_relationship_rebuild', 'knowledge_graph', [{'id':'candidate_selection','status':'done'},{'id':'semantic_reasoning','status':status},{'id':'edge_validation','status':'done'}]),
+    }
+    workflow_id, entry, steps = workflow_map.get(kind, ('delivery_efficiency_insight', 'chart_analysis', [{'id':'metric_snapshot','status':'done'},{'id':'benchmark','status':'done'},{'id':'model_synthesis','status':status},{'id':'result','status':'done'}]))
+    rid='wf_'+uuid.uuid4().hex
     safe={k:context.get(k) for k in ('subject','period','throughput','defects','rank','score')}
-    sql=f"INSERT INTO agent_workflow_runs(run_id,workflow_id,entry_point,status,elapsed_ms,steps,context) VALUES ({_lit(rid)},'delivery_efficiency_insight','chart_analysis',{_lit(status)},{int(elapsed)},{_lit(json.dumps(steps))}::jsonb,{_lit(json.dumps(safe,ensure_ascii=False))}::jsonb)"
+    sql=f"INSERT INTO agent_workflow_runs(run_id,workflow_id,entry_point,status,elapsed_ms,steps,context) VALUES ({_lit(rid)},{_lit(workflow_id)},{_lit(entry)},{_lit(status)},{int(elapsed)},{_lit(json.dumps(steps))}::jsonb,{_lit(json.dumps(safe,ensure_ascii=False))}::jsonb)"
     subprocess.run([PSQL,DB,'-v','ON_ERROR_STOP=1','-c',sql],capture_output=True)

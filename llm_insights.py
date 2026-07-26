@@ -1,5 +1,5 @@
 """OpenAI-compatible chart insight adapter with deterministic fallback."""
-import json, os, uuid
+import json, os, re, uuid
 from pathlib import Path
 import time
 from urllib.request import Request, urlopen
@@ -11,20 +11,45 @@ SUPPORTED_MODELS = ('qwen3.5:35b', 'gemma4:31b-it-q8_0')
 def _config_path():
     return Path(os.getenv('LLM_CONFIG_PATH', Path(__file__).with_name('llm_config.json')))
 
-def _config():
+def _saved_config():
     path=_config_path()
     try:
-        saved=json.loads(path.read_text())
+        return json.loads(path.read_text())
     except (OSError, ValueError):
-        saved={}
-    return {'api_key': os.getenv('LLM_API_KEY', saved.get('api_key','')).strip(),
-            'base_url': os.getenv('LLM_BASE_URL', saved.get('base_url','https://api.openai.com/v1')).rstrip('/'),
-            'model': os.getenv('LLM_MODEL', saved.get('model',DEFAULT_MODEL)).strip(),
-            'timeout_seconds': int(os.getenv('LLM_TIMEOUT_SECONDS', saved.get('timeout_seconds', 0)))}
+        return {}
+
+def _active_profile(saved):
+    profiles = saved.get('profiles') if isinstance(saved.get('profiles'), list) else []
+    if not profiles:
+        return None
+    active_id = str(saved.get('active_profile_id') or '')
+    return next((item for item in profiles if isinstance(item, dict) and item.get('id') == active_id), profiles[0])
+
+def _config():
+    saved = _saved_config()
+    profile = _active_profile(saved) or {}
+    return {'api_key': os.getenv('LLM_API_KEY', profile.get('api_key', saved.get('api_key',''))).strip(),
+            'base_url': os.getenv('LLM_BASE_URL', profile.get('base_url', saved.get('base_url','https://api.openai.com/v1'))).rstrip('/'),
+            'model': os.getenv('LLM_MODEL', profile.get('model', saved.get('model',DEFAULT_MODEL))).strip(),
+            'timeout_seconds': int(os.getenv('LLM_TIMEOUT_SECONDS', saved.get('timeout_seconds', 0))),
+            'profile_id': str(profile.get('id') or '')}
+
+def _public_profiles(saved):
+    profiles = saved.get('profiles') if isinstance(saved.get('profiles'), list) else []
+    if not profiles and any(saved.get(key) for key in ('model', 'base_url', 'api_key')):
+        profiles = [{'id':'default','name':'默认模型配置','model':saved.get('model', DEFAULT_MODEL), 'base_url':saved.get('base_url', 'https://api.openai.com/v1'), 'api_key':saved.get('api_key','')}]
+    active_id = str(saved.get('active_profile_id') or profiles[0].get('id') or 'default')
+    return [{'id':str(item.get('id') or ''), 'name':str(item.get('name') or item.get('model') or '未命名配置'),
+             'model':str(item.get('model') or DEFAULT_MODEL), 'base_url':str(item.get('base_url') or ''),
+             'has_api_key':bool(item.get('api_key')), 'active':str(item.get('id') or '') == active_id}
+            for item in profiles if isinstance(item, dict)]
 
 def model_settings():
     config = _config()
-    return {'model': config['model'], 'base_url': config['base_url'], 'available_models': list(SUPPORTED_MODELS), 'managed_by_environment': bool(os.getenv('LLM_MODEL'))}
+    profiles = _public_profiles(_saved_config())
+    return {'model': config['model'], 'base_url': config['base_url'], 'available_models': list(SUPPORTED_MODELS),
+            'profiles': profiles, 'active_profile_id': config['profile_id'] or next((item['id'] for item in profiles if item['active']), ''),
+            'managed_by_environment': bool(os.getenv('LLM_MODEL') or os.getenv('LLM_BASE_URL') or os.getenv('LLM_API_KEY'))}
 
 def update_model(model):
     if model not in SUPPORTED_MODELS:
@@ -32,13 +57,64 @@ def update_model(model):
     if os.getenv('LLM_MODEL'):
         raise ValueError('当前模型由 LLM_MODEL 环境变量管理，不能在页面中修改。')
     path = _config_path()
-    try:
-        saved = json.loads(path.read_text())
-    except (OSError, ValueError):
-        saved = {}
-    saved['model'] = model
+    saved = _saved_config()
+    active = _active_profile(saved)
+    if active:
+        active['model'] = model
+    else:
+        saved['model'] = model
     path.write_text(json.dumps(saved, ensure_ascii=False, indent=2) + '\n')
     path.chmod(0o600)
+    return model_settings()
+
+def save_model_profile(payload):
+    if os.getenv('LLM_MODEL') or os.getenv('LLM_BASE_URL') or os.getenv('LLM_API_KEY'):
+        raise ValueError('当前模型连接由服务器环境变量管理，页面配置已锁定。')
+    profile_id = str(payload.get('id') or '').strip()
+    name = str(payload.get('name') or '').strip()
+    model = str(payload.get('model') or '').strip()
+    base_url = str(payload.get('base_url') or '').strip().rstrip('/')
+    api_key = str(payload.get('api_key') or '').strip()
+    if not profile_id or not re.match(r'^[a-zA-Z0-9_-]{2,64}$', profile_id):
+        raise ValueError('配置标识仅支持 2-64 位字母、数字、下划线或连字符。')
+    if not name or not model or not base_url:
+        raise ValueError('请填写配置名称、模型名与 Base URL。')
+    saved = _saved_config(); profiles = saved.get('profiles') if isinstance(saved.get('profiles'), list) else []
+    if not profiles and any(saved.get(key) for key in ('model', 'base_url', 'api_key')):
+        profiles = [{'id':'default','name':'默认模型配置','model':saved.get('model', DEFAULT_MODEL), 'base_url':saved.get('base_url', 'https://api.openai.com/v1'), 'api_key':saved.get('api_key','')}]
+    existing = next((item for item in profiles if isinstance(item, dict) and item.get('id') == profile_id), None)
+    if existing:
+        existing.update({'name':name,'model':model,'base_url':base_url})
+        if api_key: existing['api_key'] = api_key
+    else:
+        profiles.append({'id':profile_id,'name':name,'model':model,'base_url':base_url,'api_key':api_key})
+    saved.pop('model', None); saved.pop('base_url', None); saved.pop('api_key', None)
+    saved['profiles'] = profiles
+    if payload.get('activate') or not saved.get('active_profile_id'):
+        saved['active_profile_id'] = profile_id
+    path = _config_path(); path.write_text(json.dumps(saved, ensure_ascii=False, indent=2) + '\n'); path.chmod(0o600)
+    return model_settings()
+
+def activate_model_profile(profile_id):
+    if os.getenv('LLM_MODEL') or os.getenv('LLM_BASE_URL') or os.getenv('LLM_API_KEY'):
+        raise ValueError('当前模型连接由服务器环境变量管理，页面配置已锁定。')
+    saved = _saved_config(); profiles = saved.get('profiles') if isinstance(saved.get('profiles'), list) else []
+    if not any(isinstance(item, dict) and item.get('id') == profile_id for item in profiles):
+        raise ValueError('模型配置不存在。')
+    saved['active_profile_id'] = profile_id
+    path = _config_path(); path.write_text(json.dumps(saved, ensure_ascii=False, indent=2) + '\n'); path.chmod(0o600)
+    return model_settings()
+
+def delete_model_profile(profile_id):
+    if os.getenv('LLM_MODEL') or os.getenv('LLM_BASE_URL') or os.getenv('LLM_API_KEY'):
+        raise ValueError('当前模型连接由服务器环境变量管理，页面配置已锁定。')
+    saved = _saved_config(); profiles = saved.get('profiles') if isinstance(saved.get('profiles'), list) else []
+    kept = [item for item in profiles if not (isinstance(item, dict) and item.get('id') == profile_id)]
+    if len(kept) == len(profiles): raise ValueError('模型配置不存在。')
+    if not kept: raise ValueError('至少保留一个模型配置。')
+    saved['profiles'] = kept
+    if saved.get('active_profile_id') == profile_id: saved['active_profile_id'] = kept[0].get('id')
+    path = _config_path(); path.write_text(json.dumps(saved, ensure_ascii=False, indent=2) + '\n'); path.chmod(0o600)
     return model_settings()
 
 def model_health():
@@ -113,6 +189,10 @@ def _prompt(context):
             "使用简洁中文输出四段：现状；对比；可验证假设；下一步核查。总字数不超过 350 个汉字。"
             +"\n指标 JSON："+json.dumps(context,ensure_ascii=False,sort_keys=True))
 
+def _audit_feature(context):
+    return {'meeting_cmmi':'cmmi_pa_screening', 'knowledge_ingestion':'knowledge_ingestion',
+            'knowledge_relationship_rebuild':'knowledge_relationship_rebuild'}.get(str(context.get('assessment_kind') or ''), 'chart_insight')
+
 def analyze(context):
     config=_config(); key=config['api_key']; base=config['base_url']; model=config['model']
     request_id='llm_'+uuid.uuid4().hex
@@ -127,11 +207,11 @@ def analyze(context):
             # Zero means wait for the model to finish; do not mistake long inference for failure.
             with urlopen(req, timeout=timeout_seconds or None) as response: payload=json.loads(response.read())
             text=payload['choices'][0]['message']['content']; elapsed=(time.time()-started)*1000
-            log_usage('chart_insight','open_webui',model,prompt,text,elapsed,'success',request_id=request_id);log_workflow(context,'success',elapsed,'open_webui')
+            log_usage(_audit_feature(context),'open_webui',model,prompt,text,elapsed,'success',request_id=request_id);log_workflow(context,'success',elapsed,'open_webui')
             return {'mode':'llm','text':text,'request_id':request_id}
         except Exception as error:
-            fallback=_fallback(context); elapsed=(time.time()-started)*1000;log_usage('chart_insight','open_webui',model,prompt,fallback['text'],elapsed,'fallback',request_id=request_id);log_workflow(context,'fallback',elapsed,'open_webui');fallback.update({'request_id':request_id,'warning':'模型调用失败，已切换至规则解读：'+str(error)}); return fallback
-    fallback=_fallback(context);log_usage('chart_insight','rule','',prompt,fallback['text'],0,'fallback',request_id=request_id);log_workflow(context,'fallback',0,'rule');fallback['request_id']=request_id;return fallback
+            fallback=_fallback(context); elapsed=(time.time()-started)*1000;log_usage(_audit_feature(context),'open_webui',model,prompt,fallback['text'],elapsed,'fallback',request_id=request_id);log_workflow(context,'fallback',elapsed,'open_webui');fallback.update({'request_id':request_id,'warning':'模型调用失败，已切换至规则解读：'+str(error)}); return fallback
+    fallback=_fallback(context);log_usage(_audit_feature(context),'rule','',prompt,fallback['text'],0,'fallback',request_id=request_id);log_workflow(context,'fallback',0,'rule');fallback['request_id']=request_id;return fallback
 
 def analyze_stream(context):
     """Yield public SSE events while retaining one fixed model protocol and audit path."""
@@ -139,7 +219,7 @@ def analyze_stream(context):
     request_id='llm_'+uuid.uuid4().hex; prompt=_prompt(context); started=time.time(); parts=[]
     yield {'event':'meta','data':{'request_id':request_id,'provider':'open_webui','model':model,'status':'started'}}
     if not key:
-        fallback=_fallback(context); log_usage('chart_insight','rule','',prompt,fallback['text'],0,'fallback',request_id=request_id); log_workflow(context,'fallback',0,'rule')
+        fallback=_fallback(context); log_usage(_audit_feature(context),'rule','',prompt,fallback['text'],0,'fallback',request_id=request_id); log_workflow(context,'fallback',0,'rule')
         yield {'event':'complete','data':{'status':'fallback','provider':'rule_based_fallback','request_id':request_id,'analysis':fallback['text'],'warning':fallback['warning']}}
         return
     try:
@@ -159,11 +239,11 @@ def analyze_stream(context):
         text=''.join(parts).strip()
         if not text: raise ValueError('模型流未包含可展示内容')
         elapsed=(time.time()-started)*1000
-        log_usage('chart_insight','open_webui',model,prompt,text,elapsed,'success',request_id=request_id); log_workflow(context,'success',elapsed,'open_webui')
+        log_usage(_audit_feature(context),'open_webui',model,prompt,text,elapsed,'success',request_id=request_id); log_workflow(context,'success',elapsed,'open_webui')
         yield {'event':'complete','data':{'status':'completed','provider':'open_webui','request_id':request_id,'analysis':text}}
     except Exception as error:
         fallback=_fallback(context); elapsed=(time.time()-started)*1000
-        log_usage('chart_insight','open_webui',model,prompt,fallback['text'],elapsed,'fallback',request_id=request_id); log_workflow(context,'fallback',elapsed,'open_webui')
+        log_usage(_audit_feature(context),'open_webui',model,prompt,fallback['text'],elapsed,'fallback',request_id=request_id); log_workflow(context,'fallback',elapsed,'open_webui')
         yield {'event':'complete','data':{'status':'fallback','provider':'rule_based_fallback','request_id':request_id,'analysis':fallback['text'],'warning':'模型调用失败，已切换至规则解读：'+str(error)}}
 
 def _fallback(c):

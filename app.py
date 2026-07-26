@@ -14,7 +14,8 @@ from urllib.request import Request, urlopen
 
 import pandas as pd
 from flask import Flask, Response, jsonify, render_template, request, send_file, stream_with_context
-from llm_insights import analyze, analyze_stream, model_health, model_settings, update_model
+from llm_insights import (activate_model_profile, analyze, analyze_stream, delete_model_profile,
+                          model_health, model_settings, save_model_profile, update_model)
 from knowledge_graph import make_document, row_vector, score, seed_documents, vectorize
 
 app = Flask(__name__)
@@ -24,12 +25,35 @@ PSQL = os.getenv("PSQL_BIN", "/opt/homebrew/bin/psql")
 GRAINS = {"month": "月度", "week": "周度", "quarter": "季度", "year": "年度", "sprint": "Sprint"}
 DIMENSIONS = {"all": "全部", "team": "交付团队", "project": "项目集"}
 CMMI_TARGET_SETTING = 'cmmi_target_maturity_level'
+WORKFLOW_CATALOG = [
+    {'id':'delivery_efficiency_insight','title':'交付效能智能解读','summary':'以当前图表范围为输入，生成基于指标的可验证解读。','trigger':'图表角落的智能解读按钮','nodes':[
+        {'id':'metric_snapshot','title':'指标快照','settings':'读取当前筛选范围、吞吐量、缺陷率与排名。'},
+        {'id':'benchmark','title':'同期基准','settings':'仅使用同范围均值、极值与历史可用指标。'},
+        {'id':'model_synthesis','title':'模型生成','settings':'温度 0.1；最多 320 tokens；图表解读使用流式输出。'},
+        {'id':'result','title':'结果封装','settings':'呈现现状、对比、可验证假设与下一步核查。'}]},
+    {'id':'cmmi_pa_screening','title':'CMMI 3.0 PA 初筛','summary':'把组织目标映射为过程域证据覆盖与待补证信号。','trigger':'CMMI 页面“进入 PA 初筛队列”','nodes':[
+        {'id':'evidence_collection','title':'证据收集','settings':'组合效能、沟通管理、组织级产出物与 CMMI 知识。'},
+        {'id':'pa_gap_mapping','title':'PA 差距映射','settings':'以 Admin 设置的 L3/L4/L5 为目标，输出覆盖率而非能力定级。'},
+        {'id':'expert_reasoning','title':'专家推理','settings':'温度 0.1；最多 320 tokens；后台持久化队列执行。'},
+        {'id':'snapshot_persistence','title':'快照存档','settings':'保存模型、请求 ID、指标上下文与专家文本，便于复核。'}]},
+    {'id':'knowledge_ingestion','title':'知识入库与结构化','summary':'解析 URL、文件、写作与语音材料，转成可检索向量知识。','trigger':'知识图谱的多模态补充入口','nodes':[
+        {'id':'source_parsing','title':'来源解析','settings':'提取可读文本，保留来源、标题与原始证据边界。'},
+        {'id':'structure_extraction','title':'结构化提炼','settings':'温度 0.1；最多 320 tokens；输出摘要、主题、实体与可检索知识。'},
+        {'id':'vector_indexing','title':'向量索引','settings':'写入本地词项向量、元数据和来源引用。'}]},
+    {'id':'knowledge_relationship_rebuild','title':'知识语义关系重组','summary':'由模型筛选跨来源候选对，只写入可审计的关系。','trigger':'知识图谱“AI 重组语义关系”','nodes':[
+        {'id':'candidate_selection','title':'候选关系筛选','settings':'按跨来源词项相似度生成候选对。'},
+        {'id':'semantic_reasoning','title':'语义关系判断','settings':'温度 0.1；最多 640 tokens；关系限定为支撑、风险信号、治理约束、验证证据、同主题。'},
+        {'id':'edge_validation','title':'关系验证与写入','settings':'校验 JSON、置信度 0.50-0.95 与证据摘要后才写入。'}]},
+]
 CMMI_JOB_QUEUE = Queue()
 CMMI_QUEUE_LOCK = threading.Lock()
 CMMI_WORKER_STARTED = False
 KNOWLEDGE_REFRESH_QUEUE = Queue()
 KNOWLEDGE_REFRESH_LOCK = threading.Lock()
 KNOWLEDGE_REFRESH_WORKER_STARTED = False
+KNOWLEDGE_RELATION_QUEUE = Queue()
+KNOWLEDGE_RELATION_LOCK = threading.Lock()
+KNOWLEDGE_RELATION_WORKER_STARTED = False
 
 def sql_lit(value):
     return "'" + str(value).replace("'", "''") + "'"
@@ -334,14 +358,17 @@ def knowledge_refresh_worker():
         run_knowledge_refresh_job(KNOWLEDGE_REFRESH_QUEUE.get())
         KNOWLEDGE_REFRESH_QUEUE.task_done()
 
-def enqueue_knowledge_refresh(job_type):
+def ensure_knowledge_refresh_worker():
     global KNOWLEDGE_REFRESH_WORKER_STARTED
-    job_id='knowledge_'+uuid.uuid4().hex
-    query(f"INSERT INTO knowledge_refresh_jobs (job_id,job_type) VALUES ({sql_lit(job_id)},{sql_lit(job_type)})")
     with KNOWLEDGE_REFRESH_LOCK:
         if not KNOWLEDGE_REFRESH_WORKER_STARTED:
             threading.Thread(target=knowledge_refresh_worker,name='knowledge-refresh-worker',daemon=True).start()
             KNOWLEDGE_REFRESH_WORKER_STARTED=True
+
+def enqueue_knowledge_refresh(job_type):
+    job_id='knowledge_'+uuid.uuid4().hex
+    query(f"INSERT INTO knowledge_refresh_jobs (job_id,job_type) VALUES ({sql_lit(job_id)},{sql_lit(job_type)})")
+    ensure_knowledge_refresh_worker()
     KNOWLEDGE_REFRESH_QUEUE.put(job_id)
     return job_id
 
@@ -369,12 +396,16 @@ def knowledge_relation_candidates(limit=18):
         if len(result) >= limit: break
     return result
 
-def rebuild_knowledge_relations():
+def rebuild_knowledge_relations(progress_callback=None):
+    report = progress_callback or (lambda *_args, **_kwargs: None)
+    report('candidate_selection',20,'正在筛选跨来源候选知识对。')
     candidates = knowledge_relation_candidates()
     if not candidates: return {'status':'no_candidates', 'count':0, 'message':'当前知识段之间缺少可供模型复核的跨来源候选关系。'}
+    report('model_reasoning',55,f'正在由 Stella 判断 {len(candidates)} 个候选关系。', candidate_count=len(candidates))
     result = analyze({'assessment_kind':'knowledge_relationship_rebuild', 'candidates':candidates, 'max_tokens':640})
     if result.get('mode') != 'llm':
         return {'status':'fallback', 'count':0, 'message':'模型未返回可审计的关系判断，保留现有语义关系。', 'warning':result.get('warning','')}
+    report('validating',82,'正在解析模型结论并校验关系证据。',candidate_count=len(candidates),request_id=result.get('request_id',''))
     raw = str(result.get('text') or '').strip()
     match = re.search(r'\[\s*\{.*\}\s*\]', raw, flags=re.S)
     if not match: return {'status':'invalid', 'count':0, 'message':'模型响应未满足关系 JSON 格式，现有语义关系未改动。'}
@@ -392,6 +423,7 @@ def rebuild_knowledge_relations():
         approved.append((source, target, relation, confidence, str(item.get('evidence',''))[:160]))
     if not approved: return {'status':'no_relations', 'count':0, 'message':'模型未确认足够明确的语义关系，现有语义关系未改动。'}
     values = ','.join(f"({sql_lit(source)},{sql_lit(document_map[target]['title'])},{sql_lit(target)},{sql_lit(relation)},{confidence},'llm',{confidence},{sql_lit(evidence)})" for source, target, relation, confidence, evidence in approved)
+    report('writing_graph',95,'正在写入已确认的语义关系。',candidate_count=len(candidates),relation_count=len(approved),request_id=result.get('request_id',''))
     query(f"""BEGIN;
       DELETE FROM knowledge_graph_edges WHERE method='llm';
       INSERT INTO knowledge_graph_edges (from_knowledge_id,to_label,to_knowledge_id,relation_type,weight,method,confidence,evidence)
@@ -400,6 +432,43 @@ def rebuild_knowledge_relations():
         weight=EXCLUDED.weight, method=EXCLUDED.method, confidence=EXCLUDED.confidence, evidence=EXCLUDED.evidence;
       COMMIT;""")
     return {'status':'completed', 'count':len(approved), 'candidate_count':len(candidates), 'message':f'模型已从 {len(candidates)} 个候选对中确认 {len(approved)} 条语义关系。', 'request_id':result.get('request_id','')}
+
+def update_knowledge_relation_job(job_id, status, phase, progress, message, **fields):
+    values=[f"status={sql_lit(status)}",f"phase={sql_lit(phase)}",f"progress={int(progress)}",f"message={sql_lit(message)}"]
+    values.extend(f"{key}=now()" if value=='now()' else f"{key}={sql_lit(value)}" for key,value in fields.items())
+    query(f"UPDATE knowledge_relation_jobs SET {', '.join(values)} WHERE job_id={sql_lit(job_id)}")
+
+def run_knowledge_relation_job(job_id):
+    rows=query(f"SELECT status FROM knowledge_relation_jobs WHERE job_id={sql_lit(job_id)}")
+    if not rows or rows[0]['status'] != 'queued': return
+    try:
+        update_knowledge_relation_job(job_id,'running','candidate_selection',8,'正在加载知识图谱并准备候选关系。',started_at='now()')
+        def report(phase, progress, message, **fields):
+            update_knowledge_relation_job(job_id,'running',phase,progress,message,**fields)
+        result=rebuild_knowledge_relations(report)
+        final_status='completed' if result.get('status') in {'completed','no_candidates','no_relations','fallback','invalid'} else 'failed'
+        update_knowledge_relation_job(job_id,final_status,'completed' if final_status=='completed' else 'failed',100,result.get('message','语义关系重组结束。'),relation_count=result.get('count',0),candidate_count=result.get('candidate_count',0),request_id=result.get('request_id',''),completed_at='now()')
+    except Exception as error:
+        update_knowledge_relation_job(job_id,'failed','failed',100,'语义关系重组未完成。',error_message=str(error)[:500],completed_at='now()')
+
+def knowledge_relation_worker():
+    while True:
+        run_knowledge_relation_job(KNOWLEDGE_RELATION_QUEUE.get())
+        KNOWLEDGE_RELATION_QUEUE.task_done()
+
+def ensure_knowledge_relation_worker():
+    global KNOWLEDGE_RELATION_WORKER_STARTED
+    with KNOWLEDGE_RELATION_LOCK:
+        if not KNOWLEDGE_RELATION_WORKER_STARTED:
+            threading.Thread(target=knowledge_relation_worker,name='knowledge-relation-worker',daemon=True).start()
+            KNOWLEDGE_RELATION_WORKER_STARTED=True
+
+def enqueue_knowledge_relation_job():
+    job_id='relation_'+uuid.uuid4().hex
+    query(f"INSERT INTO knowledge_relation_jobs (job_id) VALUES ({sql_lit(job_id)})")
+    ensure_knowledge_relation_worker()
+    KNOWLEDGE_RELATION_QUEUE.put(job_id)
+    return job_id
 
 def retrieve_knowledge(query_text, limit=6):
     try:
@@ -431,6 +500,10 @@ def selection():
     return grain, dimension, value if value in valid_members else default, members
 
 @app.get("/")
+def stella_overview():
+    return render_template("stella_overview.html")
+
+@app.get("/delivery-efficiency")
 def dashboard():
     return render_template("dashboard.html")
 
@@ -452,7 +525,15 @@ def knowledge_assets():
 
 @app.get('/workforce')
 def workforce():
-    return render_template('workforce.html')
+    return render_template('workforce.html', view='people')
+
+@app.get('/workforce/teams')
+def workforce_teams():
+    return render_template('workforce.html', view='teams')
+
+@app.get('/workforce/accounts')
+def workforce_accounts():
+    return render_template('workforce.html', view='accounts')
 
 @app.get('/knowledge-graph')
 def knowledge_graph():
@@ -614,6 +695,16 @@ def rebuild_knowledge_graph_relations():
         app.logger.exception('knowledge relation rebuild failed')
         return jsonify({'error':f'AI 关系重组失败：{str(error)[:160]}'}), 500
 
+@app.post('/api/knowledge-graph/relation-jobs')
+def create_knowledge_relation_job():
+    job_id=enqueue_knowledge_relation_job()
+    return jsonify({'job_id':job_id,'status':'queued','progress':0,'message':'已加入 AI 语义关系重组队列。'}),202
+
+@app.get('/api/knowledge-graph/relation-jobs/latest')
+def latest_knowledge_relation_job():
+    rows=query("SELECT job_id,status,phase,progress,message,relation_count,candidate_count,request_id,error_message,created_at,started_at,completed_at FROM knowledge_relation_jobs ORDER BY created_at DESC LIMIT 1")
+    return jsonify({'job':rows[0] if rows else None})
+
 @app.get('/api/knowledge-graph')
 def knowledge_graph_data():
     source = request.args.get('source', '').strip()
@@ -633,6 +724,17 @@ def knowledge_graph_data():
               'name':row['relation_type'], 'method':row.get('method') or 'system', 'confidence':row.get('confidence'), 'evidence':row.get('evidence')}
              for row in edges if row['from_knowledge_id'] in visible_ids and (not row.get('to_knowledge_id') or row['to_knowledge_id'] in visible_ids)]
     return jsonify({'summary':summary, 'documents':documents, 'graph':{'nodes':nodes, 'links':links}})
+
+@app.delete('/api/knowledge-graph/documents/<knowledge_id>')
+def delete_knowledge_document(knowledge_id):
+    rows=query(f"SELECT title FROM knowledge_documents WHERE knowledge_id={sql_lit(knowledge_id)}")
+    if not rows:
+        return jsonify({'error':'知识内容不存在或已删除。'}),404
+    query(f"""BEGIN;
+      DELETE FROM knowledge_graph_edges WHERE from_knowledge_id={sql_lit(knowledge_id)} OR to_knowledge_id={sql_lit(knowledge_id)};
+      DELETE FROM knowledge_documents WHERE knowledge_id={sql_lit(knowledge_id)};
+      COMMIT;""")
+    return jsonify({'message':f"已删除知识内容：{rows[0]['title']}，并清理关联关系。"})
 
 def knowledge_content_from_file(file):
     name = file.filename or 'uploaded-file'
@@ -899,14 +1001,29 @@ def ai_admin():
 def admin_llm_usage():
     summary=query("SELECT count(*) AS requests, coalesce(sum(total_tokens),0) AS tokens, coalesce(sum(latency_ms),0) AS latency_ms FROM llm_usage_logs WHERE created_at >= now()-interval '30 days'")[0]
     models=query("SELECT model_provider,model_name,count(*) AS requests,sum(total_tokens) AS tokens,round(avg(latency_ms)) AS avg_latency_ms FROM llm_usage_logs GROUP BY 1,2 ORDER BY tokens DESC")
+    features=query("""SELECT feature_code,count(*) AS requests,coalesce(sum(input_tokens),0) AS input_tokens,
+      coalesce(sum(output_tokens),0) AS output_tokens,coalesce(sum(total_tokens),0) AS tokens,
+      round(avg(latency_ms)) AS avg_latency_ms,count(*) FILTER (WHERE status <> 'success') AS non_success_count
+      FROM llm_usage_logs WHERE created_at >= now()-interval '30 days'
+      GROUP BY 1 ORDER BY tokens DESC, feature_code""")
+    daily=query("""SELECT to_char(date_trunc('day',created_at),'MM-DD') AS day,
+      coalesce(sum(total_tokens),0) AS tokens,count(*) AS requests
+      FROM llm_usage_logs WHERE created_at >= now()-interval '30 days'
+      GROUP BY 1,date_trunc('day',created_at) ORDER BY date_trunc('day',created_at)""")
     recent=query("SELECT feature_code,entry_point,model_provider,model_name,input_tokens,output_tokens,total_tokens,latency_ms,status,created_at FROM llm_usage_logs ORDER BY created_at DESC LIMIT 80")
-    return jsonify({'summary':summary,'models':models,'recent':recent})
+    return jsonify({'summary':summary,'models':models,'features':features,'daily':daily,'recent':recent})
 
 @app.get('/api/admin/agent-workflows')
 def admin_agent_workflows():
-    catalog=[{'id':'delivery_efficiency_insight','title':'交付效能智能解读','summary':'指标快照 -> 同期基准 -> 模型生成 -> 可验证建议','nodes':['指标快照','基准对比','模型生成','结果封装']}]
     runs=query("SELECT run_id,workflow_id,entry_point,status,elapsed_ms,steps,context,created_at FROM agent_workflow_runs ORDER BY created_at DESC LIMIT 60")
-    return jsonify({'catalog':catalog,'runs':runs})
+    return jsonify({'catalog':WORKFLOW_CATALOG,'runs':runs})
+
+@app.get('/api/admin/agent-workflows/<workflow_id>')
+def admin_agent_workflow_detail(workflow_id):
+    workflow = next((item for item in WORKFLOW_CATALOG if item['id'] == workflow_id), None)
+    if not workflow: return jsonify({'error':'工作流不存在。'}), 404
+    runs=query(f"SELECT run_id,status,elapsed_ms,steps,context,created_at FROM agent_workflow_runs WHERE workflow_id={sql_lit(workflow_id)} ORDER BY created_at DESC LIMIT 16")
+    return jsonify({'workflow':workflow,'runs':runs})
 
 @app.post('/api/admin/model-health')
 def admin_model_health():
@@ -921,9 +1038,64 @@ def admin_model_config():
         return jsonify(model_settings())
     payload = request.get_json(silent=True) or {}
     try:
+        action = str(payload.get('action') or 'select')
+        if action == 'save_profile': return jsonify(save_model_profile(payload))
+        if action == 'activate_profile': return jsonify(activate_model_profile(str(payload.get('id') or '').strip()))
+        if action == 'delete_profile': return jsonify(delete_model_profile(str(payload.get('id') or '').strip()))
         return jsonify(update_model(str(payload.get('model', '')).strip()))
     except ValueError as error:
         return jsonify({'error': str(error)}), 400
+
+@app.get('/api/admin/queues')
+def admin_queues():
+    cmmi_batches=query("""SELECT 'cmmi_batch' AS queue_type,b.batch_id AS job_id,'CMMI PA 初筛' AS queue_name,
+      b.status,count(*) FILTER (WHERE j.status='completed') AS completed_count,
+      count(*) FILTER (WHERE j.status='failed') AS failed_count,
+      count(*) FILTER (WHERE j.status='running') AS running_count,b.total_count,
+      concat(b.time_grain, ' · ', b.dimension_type) AS scope,b.message,b.created_at,b.completed_at
+      FROM meeting_cmmi_assessment_batches b LEFT JOIN meeting_cmmi_assessment_jobs j ON j.batch_id=b.batch_id
+      GROUP BY b.batch_id ORDER BY b.created_at DESC LIMIT 24""")
+    refresh=query("""SELECT 'knowledge_refresh' AS queue_type,job_id,concat('知识刷新 · ',job_type) AS queue_name,status,
+      CASE WHEN status='completed' THEN 1 ELSE 0 END AS completed_count,CASE WHEN status='failed' THEN 1 ELSE 0 END AS failed_count,
+      CASE WHEN status='running' THEN 1 ELSE 0 END AS running_count,1 AS total_count,phase AS scope,message,created_at,completed_at,progress,error_message
+      FROM knowledge_refresh_jobs ORDER BY created_at DESC LIMIT 24""")
+    relations=query("""SELECT 'knowledge_relation' AS queue_type,job_id,'知识语义关系重组' AS queue_name,status,
+      CASE WHEN status='completed' THEN 1 ELSE 0 END AS completed_count,CASE WHEN status='failed' THEN 1 ELSE 0 END AS failed_count,
+      CASE WHEN status='running' THEN 1 ELSE 0 END AS running_count,1 AS total_count,phase AS scope,message,created_at,completed_at,progress,error_message
+      FROM knowledge_relation_jobs ORDER BY created_at DESC LIMIT 24""")
+    items=cmmi_batches + refresh + relations
+    summary={'active':sum(1 for item in items if item['status'] in {'queued','running'}), 'failed':sum(1 for item in items if item['status']=='failed'), 'items':len(items)}
+    return jsonify({'summary':summary,'items':items})
+
+@app.post('/api/admin/queues/<queue_type>/<job_id>/<action>')
+def admin_queue_action(queue_type, job_id, action):
+    if action not in {'restart','delete'}: return jsonify({'error':'不支持的队列操作。'}), 400
+    if queue_type == 'cmmi_batch':
+        batch=query(f"SELECT status FROM meeting_cmmi_assessment_batches WHERE batch_id={sql_lit(job_id)}")
+        if not batch: return jsonify({'error':'CMMI 批次不存在。'}),404
+        if action == 'delete':
+            query(f"""BEGIN; UPDATE meeting_cmmi_assessment_batches SET status='cancelled',message='已由 Admin 从队列停止。',completed_at=now() WHERE batch_id={sql_lit(job_id)};
+              UPDATE meeting_cmmi_assessment_jobs SET status='cancelled',phase='cancelled',message='已由 Admin 从队列停止。',completed_at=now() WHERE batch_id={sql_lit(job_id)} AND status='queued'; COMMIT;""")
+            return jsonify({'message':'已停止 CMMI 批次；审计记录将保留。'})
+        if batch[0]['status'] in {'queued','running'}: return jsonify({'error':'批次仍在执行或排队中，无需重复重启。'}),409
+        query(f"""BEGIN; UPDATE meeting_cmmi_assessment_batches SET status='queued',message='已由 Admin 重新加入队列。',completed_at=NULL WHERE batch_id={sql_lit(job_id)};
+          UPDATE meeting_cmmi_assessment_jobs SET status='queued',phase='queued',message='已由 Admin 重新加入队列。',started_at=NULL,completed_at=NULL,error_message=NULL WHERE batch_id={sql_lit(job_id)} AND status IN ('failed','cancelled'); COMMIT;""")
+        rows=query(f"SELECT job_id FROM meeting_cmmi_assessment_jobs WHERE batch_id={sql_lit(job_id)} AND status='queued' ORDER BY created_at")
+        ensure_cmmi_worker()
+        for row in rows: CMMI_JOB_QUEUE.put(row['job_id'])
+        return jsonify({'message':f'已重新加入 {len(rows)} 个 CMMI 周期任务。'})
+    table = {'knowledge_refresh':'knowledge_refresh_jobs','knowledge_relation':'knowledge_relation_jobs'}.get(queue_type)
+    if not table: return jsonify({'error':'未知队列。'}),400
+    rows=query(f"SELECT status{',job_type' if queue_type == 'knowledge_refresh' else ''} FROM {table} WHERE job_id={sql_lit(job_id)}")
+    if not rows: return jsonify({'error':'队列节点不存在。'}),404
+    if rows[0]['status'] == 'running': return jsonify({'error':'节点正在运行，请等待完成后再重试或删除。'}),409
+    if action == 'delete':
+        query(f"DELETE FROM {table} WHERE job_id={sql_lit(job_id)}")
+        return jsonify({'message':'队列节点已删除。'})
+    query(f"UPDATE {table} SET status='queued',phase='queued',progress=0,message='已由 Admin 重新加入队列。',started_at=NULL,completed_at=NULL,error_message=NULL WHERE job_id={sql_lit(job_id)}")
+    if queue_type == 'knowledge_refresh': ensure_knowledge_refresh_worker(); KNOWLEDGE_REFRESH_QUEUE.put(job_id)
+    else: ensure_knowledge_relation_worker(); KNOWLEDGE_RELATION_QUEUE.put(job_id)
+    return jsonify({'message':'队列节点已重新加入执行队列。'})
 
 @app.route('/api/admin/cmmi-target', methods=['GET', 'POST'])
 def admin_cmmi_target():
@@ -1522,6 +1694,38 @@ def ensure_cmmi_worker():
             threading.Thread(target=cmmi_worker, name='cmmi-assessment-worker', daemon=True).start()
             CMMI_WORKER_STARTED = True
 
+def recover_pending_cmmi_jobs():
+    """Restore durable CMMI work interrupted by a previous process.
+
+    The database is the source of truth for assessment jobs. Queue instances are
+    intentionally in-memory, so a Flask restart must put persisted work back
+    onto the new worker queue. A `running` row has no live worker after this
+    process starts, so it is returned to `queued` before recovery. Cancelled
+    batches are excluded because their pending jobs are deliberately retained
+    only as audit history.
+    """
+    query("""UPDATE meeting_cmmi_assessment_jobs j
+      SET status='queued', phase='queued',
+          message='服务重启后已恢复到 CMMI 评估队列。', started_at=NULL
+      FROM meeting_cmmi_assessment_batches b
+      WHERE j.batch_id=b.batch_id AND j.status='running' AND b.status <> 'cancelled'""")
+    query("""UPDATE meeting_cmmi_assessment_jobs
+      SET status='queued', phase='queued',
+          message='服务重启后已恢复到 CMMI 评估队列。', started_at=NULL
+      WHERE batch_id IS NULL AND status='running'""")
+    rows = query("""SELECT j.job_id
+      FROM meeting_cmmi_assessment_jobs j
+      LEFT JOIN meeting_cmmi_assessment_batches b ON b.batch_id=j.batch_id
+      WHERE j.status='queued' AND coalesce(b.status, '') <> 'cancelled'
+      ORDER BY j.created_at, j.job_id""")
+    if not rows:
+        return 0
+    ensure_cmmi_worker()
+    for row in rows:
+        CMMI_JOB_QUEUE.put(row['job_id'])
+    app.logger.info('Restored %s persisted CMMI assessment job(s) after startup.', len(rows))
+    return len(rows)
+
 def enqueue_cmmi_job(grain, dimension, period, batch_id=None):
     job_id = 'cmmi_' + uuid.uuid4().hex
     query(f"""INSERT INTO meeting_cmmi_assessment_jobs
@@ -1675,4 +1879,5 @@ def update_completed_statuses():
     return jsonify({"completed_statuses": statuses})
 
 if __name__ == "__main__":
+    recover_pending_cmmi_jobs()
     app.run(host="127.0.0.1", port=int(os.getenv("PORT", "5003")), debug=False, threaded=True)

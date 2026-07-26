@@ -388,6 +388,22 @@ CREATE TABLE IF NOT EXISTS knowledge_refresh_jobs (
 );
 CREATE INDEX IF NOT EXISTS knowledge_refresh_jobs_lookup_idx ON knowledge_refresh_jobs (job_type, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS knowledge_relation_jobs (
+    job_id text PRIMARY KEY,
+    status text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','completed','failed')),
+    phase text NOT NULL DEFAULT 'queued',
+    progress integer NOT NULL DEFAULT 0 CHECK (progress BETWEEN 0 AND 100),
+    message text NOT NULL DEFAULT '已加入语义关系重组队列。',
+    relation_count integer NOT NULL DEFAULT 0,
+    candidate_count integer NOT NULL DEFAULT 0,
+    request_id text,
+    error_message text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    started_at timestamptz,
+    completed_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS knowledge_relation_jobs_lookup_idx ON knowledge_relation_jobs (created_at DESC);
+
 -- DevOps Jira export: the source's Created time is the incoming-work time axis.
 CREATE TABLE IF NOT EXISTS devops_tickets (
     ticket_id text PRIMARY KEY,
