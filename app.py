@@ -26,8 +26,66 @@ DATABASE_URL = os.getenv("DATABASE_URL", "postgresql:///jira_delivery_metrics?ho
 PSQL = os.getenv("PSQL_BIN", "/opt/homebrew/bin/psql")
 GRAINS = {"month": "月度", "week": "周度", "quarter": "季度", "year": "年度", "sprint": "Sprint"}
 DIMENSIONS = {"all": "全部", "team": "交付团队", "project": "项目集"}
+METRIC_ENCYCLOPEDIA = [
+    {'id':'throughput', 'name':'百人天吞吐量', 'category':'研发效能', 'unit':'指数', 'standard':'Flow Metrics / Agile throughput', 'source':'metric_eav · throughput_per_100_story_points', 'formula':'(完成故事数 + 完成技术需求数) / 完成故事点 x 100', 'page':'/delivery-efficiency', 'page_label':'交付效能', 'definition':'在统一完成口径下，用已完成的故事与技术需求数量相对已完成故事点规模观察交付流动效率。数值越高通常表示在同等点数下完成了更多事项，但应同时检查事项粒度。', 'history':'敏捷团队早期常以 Velocity 观察完成量；随着跨团队比较需求增加，组织会把完成事项与规模口径同时呈现，以降低单看故事点带来的估算差异。', 'table':'metric_eav', 'metric_key':'throughput_per_100_story_points'},
+    {'id':'defect_rate', 'name':'百人天缺陷率', 'category':'研发效能', 'unit':'指数', 'standard':'ISO/IEC 25010 quality measurement practice', 'source':'metric_eav · defect_rate_per_100_story_points', 'formula':'完成缺陷数 / 完成故事与技术需求总故事点 x 100', 'page':'/delivery-efficiency', 'page_label':'交付效能', 'definition':'以同一完成月份内关闭的缺陷数量相对已完成交付规模观察质量压力。数值越低越好；它是过程质量信号，不等同于线上事故率或客户影响。', 'history':'软件质量管理从缺陷密度逐步发展为按交付规模归一化的质量度量，用于让不同规模的团队可以在同一张趋势图中讨论风险。', 'table':'metric_eav', 'metric_key':'defect_rate_per_100_story_points'},
+    {'id':'delivery_points', 'name':'完成故事点', 'category':'研发效能', 'unit':'SP', 'standard':'Agile estimation practice', 'source':'metric_eav · delivery_completed_story_points', 'formula':'已完成故事与技术需求的 Story Point 求和', 'page':'/delivery-efficiency', 'page_label':'交付效能', 'definition':'在用户定义的完成状态且 Resolved 有值时，故事和技术需求的故事点合计。它是吞吐量和缺陷率的共同规模分母。', 'history':'故事点由敏捷估算中的相对复杂度概念发展而来，强调团队内部的一致估算，不应直接当作工时或跨组织的人力计量。', 'table':'metric_eav', 'metric_key':'delivery_completed_story_points'},
+    {'id':'completed_delivery', 'name':'完成交付事项', 'category':'研发效能', 'unit':'项', 'standard':'Flow Metrics / Throughput', 'source':'metric_eav · delivery_completed_count', 'formula':'完成状态且 Resolved 有值的故事数 + 技术需求数', 'page':'/delivery-efficiency', 'page_label':'交付效能', 'definition':'按完成日期归集的故事与技术需求数量，用来补充故事点规模，帮助识别拆分粒度变化。', 'history':'看板方法把“完成事项数”作为最直观的流动信号之一；与在制品、周期时间一起，构成理解交付系统的基础视角。', 'table':'metric_eav', 'metric_key':'delivery_completed_count'},
+    {'id':'completed_defects', 'name':'完成缺陷数', 'category':'质量', 'unit':'项', 'standard':'Defect management practice', 'source':'metric_eav · defect_completed_count', 'formula':'完成状态且 Resolved 有值的故障事项计数', 'page':'/delivery-efficiency', 'page_label':'交付效能', 'definition':'进入完成口径的故障数量。应结合缺陷率、严重度和发布节奏判断，单独的关闭数量既可能代表治理改善，也可能代表质量压力。', 'history':'缺陷管理最初关注关闭量，现代工程治理更强调缺陷来源、逃逸率和修复时延，以避免把“关闭得快”误读成“质量更好”。', 'table':'metric_eav', 'metric_key':'defect_completed_count'},
+    {'id':'meeting_count', 'name':'会议数量', 'category':'协作治理', 'unit':'场', 'standard':'CMMI governance evidence practice', 'source':'meeting_metric_eav · meeting_count', 'formula':'期间内已记录的敏捷、业务、架构与治理会议计数', 'page':'/meetings', 'page_label':'会议治理', 'definition':'按会议日期统计的协作活动数量。它反映协作节奏，而不代表会议越多越好；应和质量、时长、行动项闭环一起阅读。', 'history':'Scrum 的事件设计强调固定节奏与目的明确。组织级治理进一步把跨团队协作会议纳入可回溯的过程证据。', 'table':'meeting_metric_eav', 'metric_key':'meeting_count'},
+    {'id':'meeting_hours', 'name':'会议投入时长', 'category':'协作治理', 'unit':'小时', 'standard':'Collaboration capacity management', 'source':'meeting_metric_eav · meeting_hours', 'formula':'期间内会议时长求和', 'page':'/meetings', 'page_label':'会议治理', 'definition':'团队用于正式协作与治理的会议投入时间。用于观察协作成本与节奏，不能独立推导生产率。', 'history':'知识工作中的协作成本长期难以量化；现代组织通常把会议时长作为容量分配信号，而不是个人绩效指标。', 'table':'meeting_metric_eav', 'metric_key':'meeting_hours'},
+    {'id':'meeting_quality', 'name':'会议平均质量分', 'category':'协作治理', 'unit':'分', 'standard':'CMMI process evidence scoring', 'source':'meeting_metric_eav · avg_quality_score', 'formula':'期间内会议质量评分的平均值', 'page':'/meetings', 'page_label':'会议治理', 'definition':'根据会议记录完整性、议题和决策等过程证据计算的平均观察分，用于发现需要复盘的协作质量信号。', 'history':'过程改进体系从“是否召开”走向“是否产生可追溯的决策、责任与闭环”，会议质量评分正服务于这一转变。', 'table':'meeting_metric_eav', 'metric_key':'avg_quality_score'},
+    {'id':'meeting_cmmi', 'name':'会议 CMMI 观察分', 'category':'过程能力', 'unit':'分', 'standard':'CMMI 3.0 evidence observation', 'source':'meeting_metric_eav · avg_cmmi_score', 'formula':'期间内会议过程证据映射分的平均值', 'page':'/meetings', 'page_label':'会议治理', 'definition':'针对会议证据的过程观察分，用来提示过程证据覆盖与改进机会，不构成组织 CMMI 成熟度定级。', 'history':'CMMI 的核心是以过程证据支持改进，而非对单一团队贴标签。系统保留这一分数的证据边界。', 'table':'meeting_metric_eav', 'metric_key':'avg_cmmi_score'},
+    {'id':'meeting_risk', 'name':'会议平均风险分', 'category':'协作治理', 'unit':'分', 'standard':'PMI risk management practice', 'source':'meeting_metric_eav · avg_risk_score', 'formula':'期间内会议记录风险评分的平均值', 'page':'/meetings', 'page_label':'会议治理', 'definition':'会议中识别的风险信号平均强度，用于定位需进入风险与行动中心的协作主题。数值应与风险数量和处置状态一并判断。', 'history':'项目风险管理从风险清单发展为持续识别、责任分配、处置和复盘的闭环，例会是最常见的风险信号来源。', 'table':'meeting_metric_eav', 'metric_key':'avg_risk_score'},
+    {'id':'action_items', 'name':'会议行动项', 'category':'协作治理', 'unit':'项', 'standard':'Action tracking practice', 'source':'meeting_metric_eav · action_item_count', 'formula':'期间内会议记录中提取的行动项计数', 'page':'/meetings', 'page_label':'会议治理', 'definition':'会议决策形成的待办事项数。高值可能说明执行活跃，也可能说明问题堆积，需要结合完成状态和逾期情况。', 'history':'行动项是把讨论转化为组织承诺的最小单位；现代 PMO 关注其责任人、截止时间、验证与关闭记录。', 'table':'meeting_metric_eav', 'metric_key':'action_item_count'},
+    {'id':'meeting_compliance', 'name':'会议合规率', 'category':'过程能力', 'unit':'%', 'standard':'Process compliance monitoring', 'source':'meeting_metric_eav · compliance_rate', 'formula':'符合会议记录与过程要求的会议数 / 会议总数 x 100', 'page':'/meetings', 'page_label':'会议治理', 'definition':'满足组织定义的会议过程与记录要求的比例。用于发现过程执行缺口，而不是评价个人或替代质量结果。', 'history':'合规度量常用于确认流程是否被稳定执行；成熟组织会把它同结果指标和定性复盘结合，避免形式化达标。', 'table':'meeting_metric_eav', 'metric_key':'compliance_rate'},
+]
+
+def _catalog_metric(metric_id, name, category, unit, standard, source, formula, page, page_label, definition, history, table, metric_key):
+    return {'id': metric_id, 'name': name, 'category': category, 'unit': unit, 'standard': standard, 'source': source,
+            'formula': formula, 'page': page, 'page_label': page_label, 'definition': definition, 'history': history,
+            'table': table, 'metric_key': metric_key}
+
+# Remaining operational EAV measures are catalogued separately when the same
+# metric key appears in distinct domains (for example, operations vs DevOps).
+METRIC_ENCYCLOPEDIA.extend([
+    _catalog_metric('sa_score','SA 综合效率得分','组织效能','分','Composite performance index','sa_metric_eav · efficiency_score','吞吐量、缺陷率及治理观察信号的受控综合计算','/sa-rankings','SA 效能','用于在相同时间范围内观察架构师负责团队组合的综合表现；仅供组织治理讨论，不替代个人绩效评价。','组合指数适合帮助治理者聚焦比较范围，成熟实践要求公开构成、避免把单一得分当成因果结论。','sa_metric_eav','efficiency_score'),
+    _catalog_metric('sa_rank','SA 效能排名','组织效能','名次','Relative performance ranking','sa_metric_eav · efficiency_rank','按综合效率得分在当前时间范围内排序','/sa-rankings','SA 效能','当前选择周期内的相对位置，随团队组合、时间范围与事实更新而变化。','排名是有限资源下的注意力分配工具，必须配合得分构成和置信边界，不能脱离样本规模使用。','sa_metric_eav','efficiency_rank'),
+    _catalog_metric('ops_ticket_count','运维工单量','运行治理','项','ITSM incident management','ops_ticket_eav · ticket_count','期间内纳入范围的运维工单计数','/ops-tickets','运维工单','反映运行支持需求规模，应与解决量、逾期率和严重度一起用于容量与风险判断。','ITSM 将事件数量作为服务运行的基础信号，并强调通过趋势、分类和根因分析识别系统性问题。','ops_ticket_eav','ticket_count'),
+    _catalog_metric('ops_resolved','运维已解决工单','运行治理','项','ITSM resolution management','ops_ticket_eav · resolved_count','期间内状态为已解决或已关闭的运维工单计数','/ops-tickets','运维工单','观察运行支持的闭环产出；需要同进入量和积压量配合，避免把短期集中关闭误解为风险消失。','服务管理实践强调以解决质量和复发情况校验关闭结果，而非只追求工单的关闭速度。','ops_ticket_eav','resolved_count'),
+    _catalog_metric('ops_overdue','运维逾期工单','运行治理','项','SLA monitoring','ops_ticket_eav · overdue_count','超过承诺处理时限的活跃运维工单计数','/ops-tickets','运维工单','用于识别服务承诺风险和待处置积压，是风险与行动中心的重要运行信号。','SLA 机制将响应与解决时限转成可监控承诺，使服务团队可以在客户影响扩大前调整优先级。','ops_ticket_eav','overdue_count'),
+    _catalog_metric('ops_overdue_rate','运维逾期率','运行治理','%','SLA compliance monitoring','ops_ticket_eav · overdue_rate','逾期活跃运维工单 / 活跃运维工单 x 100','/ops-tickets','运维工单','标准化后的服务时限压力指标，适合在不同工单规模间比较。','比例型 SLA 指标广泛用于服务运营，需注意小样本月份的波动会被放大。','ops_ticket_eav','overdue_rate'),
+    _catalog_metric('devops_ticket_count','DevOps 工单量','运行治理','项','DevOps flow monitoring','devops_ticket_eav · ticket_count','期间内纳入范围的 DevOps 工单计数','/devops-tickets','DevOps 工单','反映工程平台与发布支持需求规模，应与在途和解决时长共同解读。','DevOps 指标从部署频率和恢复时长扩展到端到端工作流可视化，使支持活动能够进入持续改进循环。','devops_ticket_eav','ticket_count'),
+    _catalog_metric('devops_completed','DevOps 已完成工单','运行治理','项','DevOps flow monitoring','devops_ticket_eav · completed_count','期间内完成的 DevOps 工单计数','/devops-tickets','DevOps 工单','用于观察支持工作流的完成产出，需与进入量和在途量同时阅读。','流动度量关注系统是否稳定地将工作从进入推进到完成，避免只在某一环节优化局部吞吐。','devops_ticket_eav','completed_count'),
+    _catalog_metric('devops_active','DevOps 在途工单','运行治理','项','Kanban work-in-progress practice','devops_ticket_eav · active_count','期末处于未完成状态的 DevOps 工单计数','/devops-tickets','DevOps 工单','显示当前工作负荷与潜在等待，异常增长通常需要检查阻塞、依赖或容量约束。','看板方法把在制品视为影响周期时间和可预测性的关键系统变量。','devops_ticket_eav','active_count'),
+    _catalog_metric('devops_resolution_hours','DevOps 平均解决时长','运行治理','小时','DORA / service restoration practice','devops_ticket_eav · avg_resolution_hours','已完成 DevOps 工单的解决时长平均值','/devops-tickets','DevOps 工单','衡量从工单处理到解决的平均时间；应配合分位数与工单类型，避免平均值掩盖长尾。','工程效能研究长期关注恢复和解决时长，以观察系统面对变更与故障时的响应能力。','devops_ticket_eav','avg_resolution_hours'),
+    _catalog_metric('devops_critical','DevOps 严重工单','运行治理','项','Incident severity management','devops_ticket_eav · critical_count','期间内被标记为严重的 DevOps 工单计数','/devops-tickets','DevOps 工单','用于定位需优先复盘的运行风险；数量不等于业务影响，应查看严重度定义和影响范围。','事件分级帮助组织将有限响应资源优先投入客户、服务连续性或安全影响更高的问题。','devops_ticket_eav','critical_count'),
+    _catalog_metric('release_count','发布数量','发布治理','次','Release management practice','cab_release_ticket_eav · release_count','期间内纳入 CAB 治理的发布记录计数','/cab-releases','发布治理','反映受治理的变更节奏，适合与审批、热修和驳回情况一同观察。','发布管理从固定窗口演进到持续交付，但仍要求风险分级、变更可追溯与回滚准备。','cab_release_ticket_eav','release_count'),
+    _catalog_metric('release_approved','发布批准数','发布治理','次','Change approval governance','cab_release_ticket_eav · approved_count','期间内已批准的发布记录计数','/cab-releases','发布治理','用于了解发布治理的放行产出，不代表发布后一定没有风险。','变更审批的目标是让风险决策可追溯；现代实践会按变更类型优化审批深度。','cab_release_ticket_eav','approved_count'),
+    _catalog_metric('release_hotfix','紧急修复发布','发布治理','次','Emergency change management','cab_release_ticket_eav · hotfix_count','期间内标记为紧急修复的发布记录计数','/cab-releases','发布治理','紧急变更节奏信号。上升时应结合缺陷、事故和常规发布质量复盘。','紧急变更流程为高优先级业务风险保留快速通道，同时要求事后评审维持治理完整性。','cab_release_ticket_eav','hotfix_count'),
+    _catalog_metric('release_rejected','发布驳回数','发布治理','次','Change governance control','cab_release_ticket_eav · rejected_count','期间内被驳回的发布记录计数','/cab-releases','发布治理','提示发布准备或风险控制存在缺口；应回到驳回原因与后续纠正行动，而非单纯追求降低数量。','治理机制通过驳回保留必要的风险闸门，重点是把原因反馈到准备流程中。','cab_release_ticket_eav','rejected_count'),
+    _catalog_metric('release_pending','待决发布数','发布治理','次','Change backlog management','cab_release_ticket_eav · pending_count','期末仍待审批或待决的发布记录计数','/cab-releases','发布治理','观察发布决策积压与依赖等待，长期积压可能影响交付节奏或暴露决策瓶颈。','变更队列管理强调透明化等待状态，使风险、依赖和授权路径可以被及时处置。','cab_release_ticket_eav','pending_count'),
+])
+
+def stella_encyclopedia_entries():
+    """Use the same governed entries and monthly EAV facts as the encyclopedia page."""
+    entries = []
+    for metric_id in ('throughput', 'defect_rate'):
+        item = next((metric for metric in METRIC_ENCYCLOPEDIA if metric['id'] == metric_id), None)
+        if not item:
+            continue
+        trend = query(f"""SELECT period_label,period_start,max(metric_value) AS value
+          FROM {item['table']} WHERE time_grain='month' AND dimension_type='all'
+            AND metric_key={sql_lit(item['metric_key'])}
+          GROUP BY period_label,period_start ORDER BY period_start""")
+        entries.append({key:value for key,value in item.items() if key not in {'table', 'metric_key'}} | {'trend':trend})
+    return entries
+
 CMMI_TARGET_SETTING = 'cmmi_target_maturity_level'
 AI_CAPABILITY_SETTING = 'ai_capability_mode'
+PRESENTATION_MASK_COOKIE = 'stella_presentation_mask'
+PRESENTATION_MASK_TTL_SECONDS = 60 * 60 * 24 * 30
+PRESENTATION_BRAND_PATTERN = re.compile(r'沃尔沃|volvo', re.IGNORECASE)
 WORKFLOW_CATALOG = [
     {'id':'delivery_efficiency_insight','title':'交付效能智能解读','summary':'以当前图表范围为输入，生成基于指标的可验证解读。','trigger':'图表角落的智能解读按钮','nodes':[
         {'id':'metric_snapshot','title':'指标快照','settings':'读取当前筛选范围、吞吐量、缺陷率与排名。'},
@@ -65,6 +123,18 @@ KNOWLEDGE_RELATION_WORKER_STARTED = False
 PMO_SIGNAL_CACHE = {'created_at': 0, 'value': None}
 PMO_SIGNAL_CACHE_LOCK = threading.Lock()
 PMO_SIGNAL_CACHE_TTL_SECONDS = 60
+GOVERNANCE_STATUS = {
+    'triage': '待研判', 'assigned': '已派发', 'accepted': '已接受', 'in_progress': '处理中',
+    'pending_validation': '待验证', 'closed': '已关闭', 'risk_accepted': '风险已接受', 'rejected': '不成立',
+}
+GOVERNANCE_TRANSITIONS = {
+    'assign': ('assigned', {'triage','assigned','accepted','in_progress','pending_validation'}),
+    'accept': ('accepted', {'assigned'}), 'start': ('in_progress', {'accepted'}),
+    'submit_validation': ('pending_validation', {'accepted','in_progress'}),
+    'close': ('closed', {'pending_validation'}), 'accept_risk': ('risk_accepted', {'accepted','in_progress','pending_validation'}),
+    'reject': ('rejected', {'triage','assigned','accepted','pending_validation'}),
+    'reopen': ('triage', {'closed','risk_accepted','rejected'}),
+}
 
 def sql_lit(value):
     return "'" + str(value).replace("'", "''") + "'"
@@ -104,6 +174,23 @@ set_capability_provider(ai_capability_enabled)
 def query(sql):
     result = subprocess.run([PSQL, DATABASE_URL, "--csv", "-v", "ON_ERROR_STOP=1", "-c", sql], text=True, capture_output=True, check=True)
     return list(csv.DictReader(result.stdout.splitlines())) if result.stdout else []
+
+def presentation_masking_enabled():
+    """Return the current browser's display-only masking preference."""
+    return request.cookies.get(PRESENTATION_MASK_COOKIE) == '1'
+
+def mask_presentation_text(value):
+    return PRESENTATION_BRAND_PATTERN.sub('***', str(value))
+
+@app.after_request
+def apply_presentation_masking(response):
+    """Mask brand terms in HTML/JSON only; source data and streams are untouched."""
+    if not presentation_masking_enabled() or response.is_streamed:
+        return response
+    if response.mimetype not in {'text/html', 'application/json'}:
+        return response
+    response.set_data(mask_presentation_text(response.get_data(as_text=True)))
+    return response
 
 EVIDENCE_COLUMNS = {
     'communication': ['日期', '组织', '交付团队', '项目集', '架构师', '沟通类型', '干系人', '议题', '决策或行动项', '行动项状态', '风险等级', '证据链接'],
@@ -561,6 +648,10 @@ def meetings():
 def knowledge_assets():
     return render_template('knowledge_assets.html')
 
+@app.get('/metric-encyclopedia')
+def metric_encyclopedia():
+    return render_template('metric_encyclopedia.html')
+
 @app.get('/workforce')
 def workforce():
     return render_template('workforce.html', view='people')
@@ -598,6 +689,62 @@ def _number(value):
         return float(value or 0)
     except (TypeError, ValueError):
         return 0.0
+
+def governance_dimensions(candidate):
+    source, scope = candidate['source'], candidate['scope']
+    return {'project': scope if source in {'研发效能','DevOps 工单'} else '',
+            'delivery_team': scope if source in {'会议治理','发布治理'} else ''}
+
+def sync_governance_candidates(candidates):
+    """Upsert factual candidates without overwriting the PMO-owned lifecycle."""
+    if not candidates:
+        return
+    values = []
+    for candidate in candidates:
+        dimensions = governance_dimensions(candidate)
+        values.append('(' + ','.join([sql_lit('gai_' + hashlib.sha256(candidate['id'].encode()).hexdigest()[:20]),
+            sql_lit(candidate['id']), sql_lit(candidate['source']), sql_lit(candidate['scope']),
+            sql_lit(dimensions['project']) if dimensions['project'] else 'NULL',
+            sql_lit(dimensions['delivery_team']) if dimensions['delivery_team'] else 'NULL',
+            sql_lit(candidate['severity']), sql_lit(candidate['title']), sql_lit(candidate['facts']),
+            sql_lit(candidate['hypothesis']), sql_lit(candidate['next_step'])]) + ')')
+    query(f"""INSERT INTO governance_action_items
+      (item_id,candidate_key,source,source_scope,project,delivery_team,severity,title,facts,hypothesis,next_step)
+      VALUES {','.join(values)}
+      ON CONFLICT (candidate_key) DO UPDATE SET source=EXCLUDED.source,source_scope=EXCLUDED.source_scope,
+        project=EXCLUDED.project,delivery_team=EXCLUDED.delivery_team,severity=EXCLUDED.severity,title=EXCLUDED.title,
+        facts=EXCLUDED.facts,hypothesis=EXCLUDED.hypothesis,next_step=EXCLUDED.next_step,last_seen_at=now(),updated_at=now()""")
+
+def governance_action_items(candidates):
+    sync_governance_candidates(candidates)
+    rows = query("""SELECT item.item_id,item.candidate_key,item.source,item.source_scope,item.project,item.delivery_team,
+      item.severity,item.title,item.facts,item.hypothesis,item.next_step,item.governance_status,item.assignee_employee_id,
+      person.display_name AS assignee_name,item.assigned_at,item.accepted_at,item.closed_at,item.decision_note,item.last_seen_at,item.updated_at
+      FROM governance_action_items item LEFT JOIN workforce_people person ON person.employee_id=item.assignee_employee_id
+      ORDER BY CASE item.governance_status WHEN 'triage' THEN 0 WHEN 'assigned' THEN 1 WHEN 'accepted' THEN 2 WHEN 'in_progress' THEN 3 WHEN 'pending_validation' THEN 4 ELSE 5 END,
+        CASE item.severity WHEN 'risk' THEN 0 ELSE 1 END,item.updated_at DESC""")
+    for row in rows:
+        row['status_label'] = GOVERNANCE_STATUS.get(row['governance_status'], row['governance_status'])
+    return rows
+
+def governance_assignees():
+    return query("""SELECT DISTINCT person.employee_id,person.display_name,person.role_name
+      FROM workforce_people person JOIN workforce_accounts account ON account.employee_id=person.employee_id
+      WHERE account.account_status='active' ORDER BY person.display_name,person.employee_id""")
+
+def governance_available_periods():
+    return [row['period'] for row in query("""SELECT to_char(period_start,'YYYY-MM') AS period
+      FROM metric_eav WHERE time_grain='month' AND dimension_type='all' GROUP BY period_start ORDER BY period_start""")]
+
+def governance_time_window():
+    periods = governance_available_periods()
+    latest = periods[-1] if periods else ''
+    start = request.args.get('start','').strip() or latest
+    end = request.args.get('end','').strip() or latest
+    if start not in periods: start = latest
+    if end not in periods: end = latest
+    if start > end: start, end = end, start
+    return start, end, periods
 
 def pmo_signal_data():
     """Read-only governance signals assembled from the existing evidence layers.
@@ -735,18 +882,65 @@ def pmo_signal_data():
 
 @app.get('/api/pmo-command')
 def pmo_command_data():
+    start, end, available_periods = governance_time_window()
     signals = pmo_signal_data()
-    projects = signals['projects']
-    candidate_count = len(signals['candidates'])
-    return jsonify({'periods':signals['periods'], 'projects':projects[:12],
-        'candidate_preview':signals['candidates'][:6], 'summary':{'project_count':len(projects), 'attention_count':candidate_count,
-        'risk_count':sum(1 for item in signals['candidates'] if item['severity']=='risk'),
+    project_filter = request.args.get('project','').strip()
+    projects = [project for project in signals['projects'] if not project_filter or project.get('name') == project_filter]
+    items = governance_action_items(signals['candidates'])
+    filters = governance_filters(items)
+    items = filter_governance_items(items)
+    return jsonify({'periods':signals['periods'], 'available_periods':available_periods, 'selected_range':{'start':start,'end':end}, 'projects':projects[:12],
+        'candidate_preview':items[:6], 'filters':filters, 'summary':{'project_count':len(projects), 'attention_count':len(items),
+        'risk_count':sum(1 for item in items if item['severity']=='risk'),
         'meeting_count':sum(_number(item.get('meeting_count')) for item in signals['meeting_teams'])}, 'notice':signals['notice']})
 
 @app.get('/api/risk-actions')
 def risk_action_data():
+    start, end, available_periods = governance_time_window()
     signals = pmo_signal_data()
-    return jsonify({'periods':signals['periods'], 'items':signals['candidates'], 'notice':signals['notice']})
+    items = governance_action_items(signals['candidates'])
+    return jsonify({'periods':signals['periods'], 'available_periods':available_periods, 'selected_range':{'start':start,'end':end}, 'items':filter_governance_items(items), 'filters':governance_filters(items),
+                    'assignees':governance_assignees(), 'statuses':GOVERNANCE_STATUS, 'notice':signals['notice']})
+
+def governance_filters(items):
+    jira_dimensions = query("""SELECT DISTINCT coalesce(nullif(project,''),'未分配项目集') AS project,
+      coalesce(nullif(delivery_team,''),'未分配交付团队') AS team FROM jira_issues ORDER BY 1,2""")
+    return {'projects': sorted({row['project'] for row in jira_dimensions if row.get('project')}),
+            'teams': sorted({row['team'] for row in jira_dimensions if row.get('team')}),
+            'assignees': sorted({item['assignee_name'] for item in items if item.get('assignee_name')}),
+            'statuses': [{'value':key,'label':label} for key,label in GOVERNANCE_STATUS.items()]}
+
+def filter_governance_items(items):
+    project = request.args.get('project','').strip(); team = request.args.get('team','').strip()
+    assignee = request.args.get('assignee','').strip(); status = request.args.get('status','').strip()
+    return [item for item in items if (not project or item.get('project') == project)
+            and (not team or item.get('delivery_team') == team)
+            and (not assignee or item.get('assignee_name') == assignee)
+            and (not status or item.get('governance_status') == status)]
+
+@app.post('/api/risk-actions/<item_id>/transition')
+def transition_governance_action(item_id):
+    payload = request.get_json(silent=True) or {}; action = str(payload.get('action') or '')
+    if action not in GOVERNANCE_TRANSITIONS:
+        return jsonify({'error':'不支持的治理动作。'}), 400
+    rows = query(f"SELECT governance_status FROM governance_action_items WHERE item_id={sql_lit(item_id)}")
+    if not rows: return jsonify({'error':'治理事项不存在。'}), 404
+    current = rows[0]['governance_status']; target, allowed = GOVERNANCE_TRANSITIONS[action]
+    if current not in allowed:
+        return jsonify({'error':f'当前“{GOVERNANCE_STATUS.get(current,current)}”状态不能执行该动作。'}), 409
+    assignee_id = str(payload.get('assignee_employee_id') or '').strip()
+    if action == 'assign':
+        person = query(f"SELECT employee_id FROM workforce_people WHERE employee_id={sql_lit(assignee_id)}")
+        if not person: return jsonify({'error':'请选择账户列表中的责任人。'}), 400
+    note = str(payload.get('note') or '').strip()[:1200]
+    updates = [f"governance_status={sql_lit(target)}", 'updated_at=now()']
+    if action == 'assign': updates += [f"assignee_employee_id={sql_lit(assignee_id)}", 'assigned_at=now()']
+    if action == 'accept': updates.append('accepted_at=now()')
+    if action in {'close','accept_risk','reject'}: updates += ['closed_at=now()', f"decision_note={sql_lit(note) if note else 'NULL'}"]
+    query(f"""BEGIN; UPDATE governance_action_items SET {','.join(updates)} WHERE item_id={sql_lit(item_id)};
+      INSERT INTO governance_action_history (item_id,action_code,from_status,to_status,note)
+      VALUES ({sql_lit(item_id)},{sql_lit(action)},{sql_lit(current)},{sql_lit(target)},{sql_lit(note) if note else 'NULL'}); COMMIT;""")
+    return jsonify({'item_id':item_id, 'status':target, 'status_label':GOVERNANCE_STATUS[target], 'message':'治理事项已更新。'})
 
 @app.get('/api/cab-releases')
 def cab_release_data():
@@ -1288,6 +1482,22 @@ def admin_ai_capability():
                     'mode': 'model_enhanced' if enabled else 'algorithmic_retrieval',
                     'notice': '模型增强模式已启用。' if enabled else '模型能力已关闭；后续分析不会向任何模型服务发起推理请求。'})
 
+@app.route('/api/admin/presentation-masking', methods=['GET', 'POST'])
+def admin_presentation_masking():
+    if request.method == 'GET':
+        enabled = presentation_masking_enabled()
+        return jsonify({'enabled': enabled,
+                        'notice': '当前浏览器正在以脱敏模式展示品牌名称。' if enabled else '当前浏览器展示原始页面文本。'})
+    payload = request.get_json(silent=True) or {}
+    if not isinstance(payload.get('enabled'), bool):
+        return jsonify({'error':'enabled 必须为布尔值。'}), 400
+    enabled = payload['enabled']
+    response = jsonify({'enabled': enabled,
+                        'notice': '脱敏模式已开启；刷新后的页面与图表数据会隐藏品牌名称。' if enabled else '脱敏模式已关闭；页面将恢复原始展示文本。'})
+    response.set_cookie(PRESENTATION_MASK_COOKIE, '1' if enabled else '0', max_age=PRESENTATION_MASK_TTL_SECONDS,
+                        secure=request.is_secure, httponly=False, samesite='Lax', path='/')
+    return response
+
 @app.get('/api/admin/queues')
 def admin_queues():
     cmmi_batches=query("""SELECT 'cmmi_batch' AS queue_type,b.batch_id AS job_id,'CMMI PA 初筛' AS queue_name,
@@ -1387,6 +1597,39 @@ def metrics():
     totals["throughput_per_100_points"] = round(100 * float(totals["completed_delivery"]) / points, 2) if points else None
     totals["defects_per_100_points"] = round(100 * float(totals["completed_defects"]) / points, 2) if points else None
     return jsonify({"grain": grain, "dimension": dimension, "value": value, "periods": rows, "summary": totals})
+
+@app.get('/api/metric-encyclopedia')
+def metric_encyclopedia_data():
+    """Return governed metric definitions and their organization-wide monthly facts.
+
+    The catalogue is deliberately allow-listed in code: this endpoint never turns a
+    user-supplied metric name into SQL and preserves the source boundary shown to
+    the reader in the encyclopedia.
+    """
+    metric_id = request.args.get('metric', '')
+    selected = next((item for item in METRIC_ENCYCLOPEDIA if item['id'] == metric_id), None)
+    if not metric_id:
+        return jsonify({'metrics': [{key: value for key, value in item.items() if key not in {'table', 'metric_key'}} for item in METRIC_ENCYCLOPEDIA]})
+    if not selected:
+        return jsonify({'error': '未找到该指标。'}), 404
+    table = selected['table']
+    metric_key = selected['metric_key']
+    rows = query(f"""
+        SELECT period_label, period_start, max(metric_value) AS value
+        FROM {table}
+        WHERE time_grain='month' AND dimension_type='all'
+          AND metric_key={sql_lit(metric_key)}
+        GROUP BY period_label, period_start
+        ORDER BY period_start
+    """)
+    values = [float(row['value']) for row in rows if row.get('value') not in (None, '')]
+    metric = {key: value for key, value in selected.items() if key not in {'table', 'metric_key'}}
+    return jsonify({'metric': metric, 'trend': rows, 'summary': {
+        'average': round(sum(values) / len(values), 2) if values else None,
+        'minimum': round(min(values), 2) if values else None,
+        'maximum': round(max(values), 2) if values else None,
+        'period_count': len(values),
+    }, 'notice': '月度均值曲线来自组织级统一 EAV 事实；每个点为当月组织范围值。'})
 
 @app.get('/api/dashboard-delivery-mix')
 def dashboard_delivery_mix():
@@ -1520,7 +1763,7 @@ def comparison_data():
 def ai_analyze_payload(payload):
     context = payload.get("context") if isinstance(payload.get("context"), dict) else {}
     subject = str(context.get("subject") or "当前图表").strip()
-    model_result = analyze({"title": subject, "entity_name": subject, **context})
+    model_result = analyze({"title": subject, "entity_name": subject, **context, "assessment_kind":"chart_insight"})
     if model_result.get("mode") == "llm":
         return jsonify({"status":"completed", "analysis": model_result["text"], "provider": "open_webui", "request_id": model_result.get("request_id")})
     return jsonify({"status":"fallback", "provider":"algorithmic", "request_id": model_result.get("request_id"), "warning":model_result.get("warning"), "analysis": model_result["text"]})
@@ -1536,7 +1779,7 @@ def ai_analyze_stream():
     subject = str(context.get("subject") or "当前图表").strip()
 
     def event_stream():
-        for item in analyze_stream({"title": subject, "entity_name": subject, **context}):
+        for item in analyze_stream({"title": subject, "entity_name": subject, **context, "assessment_kind":"chart_insight"}):
             yield f"event: {item['event']}\ndata: {json.dumps(item['data'], ensure_ascii=False)}\n\n"
 
     return Response(stream_with_context(event_stream()), mimetype="text/event-stream", headers={"Cache-Control":"no-cache", "X-Accel-Buffering":"no"})
@@ -1664,7 +1907,7 @@ def stella_research_request(payload):
         raise ValueError('问题最多 1200 个字符。')
     scope, _ = stella_safe_scope(query, sql_lit, payload.get('scope'))
     requested_topics = payload.get('topics') if isinstance(payload.get('topics'), list) else []
-    routes, trace, facts = stella_collect_facts(query, sql_lit, question, scope, requested_topics, pmo_signal_data)
+    routes, trace, facts = stella_collect_facts(query, sql_lit, question, scope, requested_topics, pmo_signal_data, stella_encyclopedia_entries)
     history = payload.get('history') if isinstance(payload.get('history'), list) else []
     bounded_history = []
     for item in history[-8:]:
@@ -1721,7 +1964,7 @@ def stella_research_query_stream():
             try:
                 stella_store_message(conversation_id, 'assistant', completed['analysis'], {
                     'request_id':completed.get('request_id', ''), 'status':completed.get('status', ''),
-                    'labels':context['route_trace'], 'scope':context['scope'],
+                    'labels':context['route_trace'], 'scope':context['scope'], 'facts':context['facts'],
                 })
             except Exception:
                 app.logger.exception('stella conversation response persistence failed')

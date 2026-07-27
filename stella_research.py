@@ -18,6 +18,8 @@ TOPICS = (
     ("devops", "DevOps 运营", ("devops", "流水线", "环境", "部署")),
     ("release", "发布治理", ("发布", "cab", "变更", "审批", "hotfix")),
     ("risk_actions", "风险与行动", ("风险", "行动", "预警", "治理")),
+    ("glossary", "指标小百科", ("名词", "解释", "定义", "口径", "指标", "公式", "计算方法")),
+    ("people", "人员信息", ("人员", "员工", "账户", "账号", "归属", "角色", "人名")),
 )
 ALLOWED_GRAINS = {"month", "week", "quarter", "year", "sprint"}
 
@@ -32,10 +34,16 @@ def _n(value):
 def route_intents(question, requested=()):
     """Return an explicit and bounded route set, preserving user topic chips."""
     lowered = str(question or "").lower()
-    requested = {str(value) for value in (requested or ())}
-    found = [key for key, _, terms in TOPICS if key in requested or any(term in lowered for term in terms)]
+    requested = [str(value) for value in (requested or ())]
+    allowed = {key for key, _, _ in TOPICS}
+    # A clicked starter question is an explicit user-selected API composition.
+    # Do not silently widen it just because the prose repeats another metric word.
+    selected = list(dict.fromkeys(key for key in requested if key in allowed))
+    if selected:
+        return selected[:5]
+    found = [key for key, _, terms in TOPICS if any(term in lowered for term in terms)]
     # A question without an obvious domain still has an auditable default.
-    return list(dict.fromkeys(found or ["delivery", "quality"]))[:4]
+    return list(dict.fromkeys(found or ["delivery", "quality"]))[:5]
 
 
 def options(query):
@@ -142,7 +150,40 @@ def _release(query, q, scope):
     return {"source":"CAB 发布治理 EAV", "period":"各源最新月度", "metrics":{row['metric_key']:_n(row['metric_value']) for row in rows}}
 
 
-def collect_facts(query, quote, question, scope, requested=(), risk_provider=None):
+def _glossary(entries=()):
+    """Expose the governed metric catalogue supplied by the application layer."""
+    return {"source":"指标小百科", "definitions":list(entries or []),
+            "boundary":"定义、标准、系统出处和月度事实均来自指标小百科的受管目录；完成状态、故事点和 Jira 团队字段仍受源数据填写质量影响。"}
+
+
+def _people(query, q, scope, question):
+    """Return a bounded, period-aware workforce view without accepting SQL from users."""
+    period = scope.get("period") or ""
+    people = query("SELECT employee_id,display_name,role_name FROM workforce_people ORDER BY display_name,employee_id LIMIT 240")
+    lowered = str(question or "").lower()
+    matches = [row for row in people if str(row.get("display_name") or "").strip() and str(row.get("display_name") or "").lower() in lowered]
+    requested = matches[:8]
+    identifiers = ",".join(q(row["employee_id"]) for row in requested)
+    where = f"AND assignment.employee_id IN ({identifiers})" if identifiers else ""
+    rows = query(f"""SELECT person.employee_id,person.display_name,person.role_name,assignment.delivery_team,
+      assignment.project,assignment.employment_status,assignment.change_type,assignment.fte,
+      count(account.account_id) FILTER (WHERE account.account_status='active') AS active_accounts
+      FROM workforce_assignments assignment JOIN workforce_people person ON person.employee_id=assignment.employee_id
+      LEFT JOIN workforce_accounts account ON account.employee_id=person.employee_id
+      WHERE assignment.effective_month={q(period)} {where}
+      GROUP BY person.employee_id,person.display_name,person.role_name,assignment.delivery_team,assignment.project,
+        assignment.employment_status,assignment.change_type,assignment.fte
+      ORDER BY person.display_name,person.employee_id LIMIT 16""")
+    summary = query(f"""SELECT count(DISTINCT employee_id) FILTER (WHERE employment_status='active') AS active_people,
+      count(DISTINCT employee_id) FILTER (WHERE change_type IN ('hire','transfer_in')) AS inflow,
+      count(DISTINCT employee_id) FILTER (WHERE change_type IN ('leave','transfer_out')) AS outflow
+      FROM workforce_assignments WHERE effective_month={q(period)}""")
+    return {"source":"人员与账户月度快照", "period":scope.get("period_label"),
+            "requested_names":[row["display_name"] for row in requested], "summary":summary[0] if summary else {},
+            "people":rows, "boundary":"仅显示所选月度的人员与账户快照；人员变动反映数据源记录，不构成个人绩效结论。"}
+
+
+def collect_facts(query, quote, question, scope, requested=(), risk_provider=None, encyclopedia_provider=None):
     routes = route_intents(question, requested)
     adapters = {"delivery":_delivery, "quality":_delivery, "comparison":_comparison, "sa_ranking":_sa, "meeting_cmmi":_meetings, "deliverables":_deliverables, "ops":_ops, "devops":_devops, "release":_release}
     facts, trace = [], []
@@ -153,6 +194,10 @@ def collect_facts(query, quote, question, scope, requested=(), risk_provider=Non
         if route == "risk_actions":
             payload = risk_provider() if risk_provider else {}
             facts.append({"source":"风险与行动透明规则", "candidates":(payload.get("candidates") or [])[:8], "boundary":payload.get("notice", "治理候选项，需人工验证。")})
+        elif route == "people":
+            facts.append(_people(query, quote, scope, question))
+        elif route == "glossary":
+            facts.append(_glossary(encyclopedia_provider() if encyclopedia_provider else ()))
         else:
             facts.append(adapters[route](query, quote, scope))
         trace.append(next(label for key,label,_ in TOPICS if key == route))

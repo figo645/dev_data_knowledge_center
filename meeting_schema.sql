@@ -236,6 +236,44 @@ CREATE TABLE IF NOT EXISTS workforce_assignments (
 );
 CREATE INDEX IF NOT EXISTS workforce_assignments_period_idx ON workforce_assignments (effective_month, delivery_team);
 
+-- PMO candidate signals become durable governance work items. Source metrics stay
+-- read-only; lifecycle, assignee and decisions are tracked separately.
+CREATE TABLE IF NOT EXISTS governance_action_items (
+    item_id text PRIMARY KEY,
+    candidate_key text NOT NULL UNIQUE,
+    source text NOT NULL,
+    source_scope text NOT NULL,
+    project text,
+    delivery_team text,
+    severity text NOT NULL CHECK (severity IN ('risk','attention')),
+    title text NOT NULL,
+    facts text NOT NULL,
+    hypothesis text NOT NULL,
+    next_step text NOT NULL,
+    governance_status text NOT NULL DEFAULT 'triage' CHECK (governance_status IN ('triage','assigned','accepted','in_progress','pending_validation','closed','risk_accepted','rejected')),
+    assignee_employee_id text REFERENCES workforce_people(employee_id) ON DELETE SET NULL,
+    assigned_at timestamptz,
+    accepted_at timestamptz,
+    closed_at timestamptz,
+    decision_note text,
+    last_seen_at timestamptz NOT NULL DEFAULT now(),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS governance_action_items_filter_idx
+    ON governance_action_items (governance_status, project, delivery_team, assignee_employee_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS governance_action_history (
+    history_id bigserial PRIMARY KEY,
+    item_id text NOT NULL REFERENCES governance_action_items(item_id) ON DELETE CASCADE,
+    action_code text NOT NULL,
+    from_status text,
+    to_status text NOT NULL,
+    actor_name text NOT NULL DEFAULT 'PMO 界面操作',
+    note text,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS governance_action_history_item_idx ON governance_action_history (item_id, created_at DESC);
+
 -- Auditable user imports.  A batch is immutable evidence of one upload while
 -- the per-field log makes individual corrections traceable afterwards.
 CREATE TABLE IF NOT EXISTS workforce_import_batches (

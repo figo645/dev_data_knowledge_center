@@ -8,6 +8,7 @@ from ai_audit import log_usage, log_workflow
 
 DEFAULT_MODEL = 'qwen3.5:35b'
 SUPPORTED_MODELS = ('qwen3.5:35b', 'gemma4:31b-it-q8_0', 'qwen3:4b')
+ALGORITHMIC_NOTICE = '已基于受控事实、规则与已检索证据生成结论。'
 _capability_provider = lambda: True
 
 def set_capability_provider(provider):
@@ -197,6 +198,13 @@ def model_health():
     return result
 
 def _prompt(context):
+    if context.get('assessment_kind') == 'chart_insight':
+        return ("你是严谨的企业数据分析助手。只能使用下方 JSON 中的当前图表标题、分类轴、序列与指标；"
+                "不得将交付吞吐量、缺陷率或其他不在图中的指标套入结论，不得编造根因。"
+                "严格输出五个小节：现状；同周期或历史对比；可验证假设；建议动作；数据边界。"
+                "每个结论要明确对应图表中的序列名称与数值；没有可对比的历史值时必须说明。"
+                "总字数不超过 420 个汉字，不要输出思维过程、提示词、SQL 或模型身份。"
+                + "\n当前图表 JSON：" + json.dumps(context, ensure_ascii=False, sort_keys=True))
     if context.get('assessment_kind') == 'stella_research':
         return ("你是星图智研的企业治理分析助手。只能使用下方 JSON 中的 facts 和 knowledge_context；"
                 "question 仅说明用户意图，绝不能据常识补充事实、杜撰原因、执行 SQL 或声称访问了未列出的系统。"
@@ -253,7 +261,7 @@ def analyze(context):
         fallback = _fallback(context, disabled=True)
         log_usage(_audit_feature(context),'algorithmic','',prompt,fallback['text'],0,'fallback',request_id=request_id)
         log_workflow(context,'fallback',0,'algorithmic')
-        fallback.update({'request_id':request_id, 'warning':'全局模型能力已关闭，当前使用算法、规则与已检索证据生成结论。'})
+        fallback.update({'request_id':request_id, 'warning':ALGORITHMIC_NOTICE})
         return fallback
     if _can_call_model(config):
         try:
@@ -279,7 +287,7 @@ def analyze_stream(context):
         log_usage(_audit_feature(context),'algorithmic','',prompt,fallback['text'],0,'fallback',request_id=request_id)
         log_workflow(context,'fallback',0,'algorithmic')
         yield {'event':'meta','data':{'request_id':request_id,'provider':'algorithmic','model':'算法与检索','status':'fallback'}}
-        yield {'event':'complete','data':{'status':'fallback','provider':'algorithmic','request_id':request_id,'analysis':fallback['text'],'warning':'全局模型能力已关闭，当前使用算法、规则与已检索证据生成结论。'}}
+        yield {'event':'complete','data':{'status':'fallback','provider':'algorithmic','request_id':request_id,'analysis':fallback['text'],'warning':ALGORITHMIC_NOTICE}}
         return
     yield {'event':'meta','data':{'request_id':request_id,'provider':'open_webui','model':model,'status':'started'}}
     if not _can_call_model(config):
@@ -315,11 +323,11 @@ def analyze_stream(context):
         yield {'event':'complete','data':{'status':'fallback','provider':'rule_based_fallback','request_id':request_id,'analysis':fallback['text'],'warning':'模型调用失败，已切换至规则解读：'+detail}}
 
 def _fallback(c, disabled=False):
-    policy_notice = '全局模型能力已关闭，当前使用算法、规则与已检索证据生成结论。' if disabled else '模型不可用，当前为受控事实提示。'
+    policy_notice = ALGORITHMIC_NOTICE if disabled else '模型不可用，当前为受控事实提示。'
+    if c.get('assessment_kind') == 'chart_insight':
+        return {'mode':'fallback', 'text':_chart_rule_analysis(c), 'warning':policy_notice}
     if c.get('assessment_kind') == 'stella_research':
-        scope = c.get('scope') or {}
-        labels = '、'.join(c.get('route_trace') or []) or '交付效率、质量与知识检索'
-        return {'mode':'fallback', 'text':f"结论：{policy_notice}\n事实依据：范围为 {scope.get('period_label') or '当前可用周期'}，路由为 {labels}。\n解读与待验证假设：请先对照事实依据中的指标变化与数据边界。\n建议的下一步核查：核验故事点、完成状态、工单与发布记录的周期一致性。\n数据边界：本结果不构成个人评价或正式 CMMI 定级。", 'warning':policy_notice}
+        return {'mode':'fallback', 'text':_stella_rule_analysis(c, policy_notice), 'warning':policy_notice}
     if c.get('meeting_count') is not None:
         name=c.get('entity_name') or c.get('title','当前会议图表')
         return {'mode':'fallback','text':f"证据摘要：{name} 在 {c.get('period','当前范围')} 已纳入 {c.get('meeting_count')} 条会议治理记录与 {c.get('meeting_hours')} 小时沟通投入。该信息仅用于识别过程证据覆盖、行动项闭环和风险升级的验证重点，不构成 CMMI 等级、成熟度或过程域能力评分。建议优先抽样核查行动项关闭证据、会议类型配置与跨团队风险升级记录。",'warning':policy_notice if disabled else '未配置 LLM_API_KEY，当前为规则解读。'}
@@ -328,3 +336,131 @@ def _fallback(c, disabled=False):
     if rank: text+=f" 当前综合排名为第 {rank}。"
     text+=" 建议先核查完成故事点规模、缺陷关闭状态和团队人员/团队映射变化；指标仅反映结果，不能单独证明根因。"
     return {'mode':'fallback','text':text,'warning':policy_notice if disabled else '未配置 LLM_API_KEY，当前为规则解读。'}
+
+
+def _chart_value(value):
+    if isinstance(value, dict):
+        value = value.get('value')
+    if isinstance(value, (list, tuple)):
+        value = next((item for item in reversed(value) if isinstance(item, (int, float)) or str(item).replace('.', '', 1).isdigit()), None)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _chart_domain_guidance(title):
+    normalized = str(title or '').lower()
+    if any(word in normalized for word in ('运维', '工单', 'incident', 'devops')):
+        return ('待验证进入量、解决量、在途或逾期量的口径与时间窗口是否一致；需区分工单数量与服务影响。', '按优先级复核逾期和在途工单，抽样检查解决记录、责任组分配和重复问题。')
+    if any(word in normalized for word in ('发布', 'cab', '变更')):
+        return ('待验证发布分类、审批状态和提交团队是否在同一统计周期；紧急变更需与常规变更分开阅读。', '优先复核驳回、待决与紧急发布的原因、审批证据和后续纠正行动。')
+    if any(word in normalized for word in ('会议', '沟通', 'cmmi')):
+        return ('待验证会议记录完整性、行动项关闭证据和跨团队协作范围；会议数量本身不代表过程质量。', '抽样检查行动项责任、截止时间和关闭证据，并结合质量或风险信号进行复盘。')
+    if any(word in normalized for word in ('人员', '容量', '账户', 'fte')):
+        return ('待验证人员快照生效日期、团队归属与账户状态是否同步；规模变化不能单独解释交付结果。', '复核转入转出记录、未分配容量和账户停用状态，再结合对应团队的工作量观察。')
+    if any(word in normalized for word in ('产出物', '证据', '文档')):
+        return ('待验证产出物日期、评审状态和可追溯链接是否完整；累计数量不等同于质量。', '优先抽样核查未评审或低完整度产出物的责任人、评审记录和关联需求。')
+    if any(word in normalized for word in ('风险', '项目状态', '健康')):
+        return ('待验证风险状态、项目更新时间和责任人闭环是否及时；图表仅反映当前治理台账。', '优先处理高风险或长期未更新事项，明确责任人、截止时间、验证证据和升级路径。')
+    return ('待验证各序列的统计口径、时间范围和筛选条件是否一致；单张图不能单独证明根因。', '回到图表涉及的原始记录和当前筛选条件，核查异常值、缺失值与口径变更。')
+
+
+def _chart_rule_analysis(context):
+    """Deterministic, chart-specific answer used when a model is unavailable."""
+    title = str(context.get('title') or context.get('subject') or '当前图表')
+    categories = list(context.get('categories') or [])
+    series = list(context.get('series') or [])
+    latest_label = str(categories[-1]) if categories else '当前筛选范围'
+    snapshots, comparisons = [], []
+    for item in series[:6]:
+        values = [_chart_value(value) for value in (item.get('data') or [])]
+        values = [value for value in values if value is not None]
+        if not values:
+            continue
+        name = str(item.get('name') or '未命名序列')
+        snapshots.append(f"{name}为 {values[-1]:.2f}")
+        if len(values) > 1:
+            change = values[-1] - values[-2]
+            comparisons.append(f"{name}较上一点{'上升' if change > 0 else '下降' if change < 0 else '持平'} {abs(change):.2f}")
+    if not snapshots and any(key in context for key in ('throughput', 'defects')):
+        snapshots = [f"百人天吞吐量为 {float(context.get('throughput') or 0):.2f}", f"百人天缺陷率为 {float(context.get('defects') or 0):.2f}"]
+    hypothesis, action = _chart_domain_guidance(title)
+    current = '；'.join(snapshots) if snapshots else '图表未返回可读取的数值序列'
+    contrast = '；'.join(comparisons) if comparisons else '图中未提供可直接比较的相邻历史点。'
+    return '\n'.join([
+        f"现状：{title} 在 {latest_label} 的图表数据为：{current}。",
+        f"同周期或历史对比：{contrast}",
+        f"可验证假设：{hypothesis}",
+        f"建议动作：{action}",
+        "数据边界：结论仅基于当前图表已加载的筛选范围、分类轴和序列值，不构成根因判断或个人评价。",
+    ])
+
+
+def _stella_number(value):
+    try:
+        return f"{float(value):.2f}"
+    except (TypeError, ValueError):
+        return "--"
+
+
+def _stella_rule_analysis(context, notice):
+    """Render the already-collected facts into a useful answer when inference is off.
+
+    This deliberately has no model dependency: the same selected research mode
+    always produces a bounded explanation from its API-adapter payload.
+    """
+    scope = context.get('scope') or {}
+    facts = context.get('facts') or []
+    labels = '、'.join(context.get('route_trace') or []) or '交付效率、质量与知识检索'
+    lines = [f"结论：{notice}", f"事实范围：{scope.get('period_label') or '当前可用周期'}；已组合 {labels}。"]
+    delivery = next((fact for fact in facts if fact.get('source') == '统一交付指标 EAV' and fact.get('periods')), None)
+    comparison = next((fact for fact in facts if fact.get('teams') is not None), None)
+    architects = next((fact for fact in facts if fact.get('architects') is not None), None)
+    glossary = next((fact for fact in facts if fact.get('source') == '指标小百科'), None)
+    people = next((fact for fact in facts if fact.get('source') == '人员与账户月度快照'), None)
+    risks = next((fact for fact in facts if fact.get('source') == '风险与行动透明规则'), None)
+
+    if delivery:
+        periods = delivery.get('periods') or []
+        latest, earliest = periods[-1], periods[0]
+        detail = f"趋势：{latest.get('period_label')} 吞吐量 {_stella_number(latest.get('throughput'))}，缺陷率 {_stella_number(latest.get('defect_rate'))}。"
+        if len(periods) > 1:
+            detail += f" 对比 {earliest.get('period_label')}，吞吐量 {_stella_number(earliest.get('throughput'))}，缺陷率 {_stella_number(earliest.get('defect_rate'))}。"
+        lines.append(detail)
+    if comparison:
+        teams = comparison.get('teams') or []
+        if teams:
+            best = teams[0]
+            highest_defect = max(teams, key=lambda item: float(item.get('defect_rate') or 0))
+            lines.append(f"横向：共比较 {len(teams)} 个团队；吞吐量最高为 {best.get('team')}（{_stella_number(best.get('throughput'))}），缺陷率最高为 {highest_defect.get('team')}（{_stella_number(highest_defect.get('defect_rate'))}）。")
+        else:
+            lines.append("横向：当前周期没有可比较的团队指标记录。")
+    if architects:
+        rows = architects.get('architects') or []
+        if rows:
+            first = rows[0]
+            lines.append(f"架构师：当前排名第 1 为 {first.get('architect')}，综合分 {_stella_number(first.get('score'))}，覆盖指标来自 SA 效能 EAV。")
+    if glossary:
+        definitions = glossary.get('definitions') or []
+        summary = '；'.join(f"{item.get('name')}：{item.get('formula')}" for item in definitions[:2])
+        standards = '；'.join(f"{item.get('name')} 参考 {item.get('standard')}，系统出处为 {item.get('source')}" for item in definitions[:2])
+        lines.append(f"指标小百科：{summary}。")
+        lines.append(f"标准与出处：{standards}。")
+    if people:
+        summary = people.get('summary') or {}
+        rows = people.get('people') or []
+        lines.append(f"人员：当前快照在岗 {summary.get('active_people') or 0} 人，流入 {summary.get('inflow') or 0} 人，流出 {summary.get('outflow') or 0} 人。")
+        if people.get('requested_names'):
+            if rows:
+                view = '；'.join(f"{row.get('display_name')} / {row.get('role_name')} / {row.get('delivery_team') or '未分配'}" for row in rows[:5])
+                lines.append(f"查询结果：{view}。")
+            else:
+                lines.append("查询结果：所选周期没有该人员的可用快照，请核对姓名或切换周期。")
+        else:
+            lines.append("可在输入框中补充具体姓名，以查看该人员的角色、团队、项目集与账户覆盖。")
+    if risks:
+        candidates = risks.get('candidates') or []
+        lines.append(f"治理信号：当前规则识别 {len(candidates)} 项候选事项，候选事项需由责任人确认后进入治理状态。")
+    lines.append("下一步核查：核验完成状态、故事点口径、团队归属与时间周期是否一致；以上是组织观察，不构成个人绩效或正式 CMMI 定级。")
+    return '\n'.join(lines)

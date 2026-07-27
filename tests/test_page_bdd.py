@@ -21,6 +21,7 @@ PAGES = {
     '/workforce/accounts': {'title': '账户与导入', 'script': 'workforce.js'},
     '/meetings': {'title': '沟通管理', 'script': 'meetings.js'},
     '/knowledge-assets': {'title': '产出物', 'script': 'knowledge_assets.js'},
+    '/metric-encyclopedia': {'title': '指标小百科', 'script': 'metric_encyclopedia.js'},
     '/knowledge-graph': {'title': '知识图谱', 'script': 'knowledge_graph.js'},
     '/ops-tickets': {'title': '运维工单分析', 'script': 'ops_tickets.js'},
     '/devops-tickets': {'title': 'DevOps 工单分析', 'script': 'devops_tickets.js'},
@@ -30,7 +31,7 @@ PAGES = {
 }
 
 NAVIGATION_ROUTES = (
-    '/', '/pmo-command', '/risk-actions', '/delivery-efficiency', '/comparison', '/sa-rankings', '/meetings', '/knowledge-assets',
+    '/', '/pmo-command', '/risk-actions', '/delivery-efficiency', '/comparison', '/sa-rankings', '/meetings', '/knowledge-assets', '/metric-encyclopedia',
     '/knowledge-graph', '/cmmi-assessment',
 )
 
@@ -56,6 +57,10 @@ def test_given_any_workspace_when_the_navigation_is_loaded_then_the_user_sees_a_
     for panel in ('models', 'queues', 'tokens', 'workflows'):
         assert f"/ai-admin?panel={panel}" in navigation
     assert "Stella 总览" not in navigation
+    assert "document.querySelectorAll('.app-content').forEach" in navigation
+    assert "topbar.className = 'topbar'" in navigation
+    assert "pageHeader?.querySelectorAll('.theme-switch, .admin-link')" in navigation
+    assert ".stella-topbar .header-actions" in navigation
     assert "const isDefaultAdmin" in navigation
     assert "localStorage.setItem(navStateKey" in navigation
     assert 'const initiallyOpen = active || collapsed[group.id] === false' in navigation
@@ -63,20 +68,98 @@ def test_given_any_workspace_when_the_navigation_is_loaded_then_the_user_sees_a_
     assert '.sidebar{position:static!important;height:auto!important;align-self:start}' in styles
     assert '.grouped-navigation .nav-item{position:relative;padding:7px 10px 7px 20px;font-size:12px}' in styles
     assert "{ id:'pmo', label:'PMO 指挥台', items:[['/pmo-command','项目状态'],['/risk-actions','风险与行动']] }" in navigation
-    assert "{ id:'knowledge', label:'知识与智能体', items:[['/stella-research','星图智研'],['/knowledge-graph','知识图谱'],['/ai-admin?panel=workflows','智能体工作流']] }" in navigation
+    assert "['/metric-encyclopedia','指标小百科']" in navigation
     assert "{ id:'operations', label:'运行与发布治理', items:[['/ops-tickets','运维工单'],['/devops-tickets','DevOps 工单'],['/cab-releases','发布治理']] }" in navigation
+
+
+def test_given_any_workspace_when_rendered_then_the_stella_overview_shell_remains_the_visual_baseline_for_type_topbar_and_sidebar():
+    theme = (ROOT / 'static' / 'theme.css').read_text()
+    for route in PAGES:
+        body = web_app.app.test_client().get(route).get_data(as_text=True)
+        assert 'theme.js' in body
+    assert 'body[data-theme]{font-family:-apple-system,BlinkMacSystemFont,"Noto Sans SC","Microsoft YaHei",sans-serif}' in theme
+    assert '.app-content>.topbar{position:relative;z-index:20;min-height:52px' in theme
+    assert 'Overview is the shared shell' in theme
 
 
 def test_given_a_system_control_subpage_when_it_is_opened_then_only_its_matching_operational_panel_is_shown():
     page = (ROOT / 'templates' / 'ai_admin.html').read_text()
     source = (ROOT / 'static' / 'ai_admin.js').read_text()
 
-    for panel in ('models', 'queues', 'tokens', 'workflows'):
+    for panel in ('models', 'system', 'queues', 'tokens', 'workflows'):
         assert f'data-admin-panel="{panel}"' in page
         assert f"{panel}: ['" in source
     assert "new URLSearchParams(window.location.search).get('panel')" in source
     assert "section.hidden = selected !== 'overview' && section.dataset.adminPanel !== selected" in source
+    assert "selectedPanel === 'system'" in source
+    assert "? [loadModelConfig()]" in source
+    assert "? [loadAiCapability(), loadPresentationMasking(), loadCmmiTarget()]" in source
     assert "selectedPanel === 'queues'" in source
+
+
+def test_given_an_admin_user_when_system_level_policy_is_opened_then_non_model_controls_are_grouped_outside_model_configuration():
+    page = (ROOT / 'templates' / 'ai_admin.html').read_text()
+    source = (ROOT / 'static' / 'ai_admin.js').read_text()
+    navigation = (ROOT / 'static' / 'theme.js').read_text()
+
+    model_section = page.split('data-admin-panel="models"', 1)[1].split('data-admin-panel="system"', 1)[0]
+    system_section = page.split('data-admin-panel="system"', 1)[1].split('data-admin-panel="queues"', 1)[0]
+    assert 'model-profiles' in model_section and '模型连接检查' in model_section
+    assert 'ai-capability-toggle' not in model_section and 'presentation-masking-toggle' not in model_section and 'cmmi-target-level' not in model_section
+    for control in ('ai-capability-toggle', 'presentation-masking-toggle', 'cmmi-target-level'):
+        assert control in system_section
+    assert "['/ai-admin?panel=system','系统控制']" in navigation
+
+
+def test_given_a_workspace_user_when_user_guidance_is_opened_then_they_can_choose_a_showcase_or_a_safe_cross_page_tour():
+    navigation = (ROOT / 'static' / 'theme.js').read_text()
+    source = (ROOT / 'static' / 'user_guide.js').read_text()
+    styles = (ROOT / 'static' / 'user_guide.css').read_text()
+
+    assert "guideButton.textContent = '用户指引'" in navigation
+    assert "guideScript.src = '/static/user_guide.js'" in navigation
+    assert '功能走马灯' in source and '全页面导览' in source
+    assert "path:'/delivery-efficiency'" in source and "path:'/pmo-command'" in source and "path:'/ai-admin?panel=system'" in source
+    assert 'target.scrollIntoView' in source and 'guide-spotlight' in source and 'guide-caption' in source
+    assert '退出导览' in source and "event.key === 'Escape'" in source and 'prefers-reduced-motion' in source
+    assert '.guide-showcase' in styles and '.guide-choice-grid' in styles and '.guide-spotlight' in styles
+    assert '@media(max-width:640px)' in styles and '@media(prefers-reduced-motion:reduce)' in styles
+
+
+def test_given_a_metric_governance_user_when_the_encyclopedia_is_opened_then_the_definition_formula_source_and_monthly_baseline_are_auditable(monkeypatch):
+    page = (ROOT / 'templates' / 'metric_encyclopedia.html').read_text()
+    source = (ROOT / 'static' / 'metric_encyclopedia.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+
+    assert '行业标准' in page and '系统出处' in page and '计算方法' in page
+    assert '当前组织月度均值' in page and 'metric-trend-chart' in page
+    assert 'METRIC_ENCYCLOPEDIA' in backend and "@app.get('/api/metric-encyclopedia')" in backend
+    assert "table = selected['table']" in backend and "metric_key={sql_lit(metric_key)}" in backend
+    assert 'echarts.init' in source and 'openMetric' in source and 'metric-page-link' in source
+
+    statements = []
+    def fake_query(sql):
+        statements.append(sql)
+        return [{'period_label': '2026-04', 'period_start': '2026-04-01', 'value': '12.5'}]
+    monkeypatch.setattr(web_app, 'query', fake_query)
+    response = web_app.app.test_client().get('/api/metric-encyclopedia?metric=throughput')
+    payload = response.get_json()
+    assert response.status_code == 200
+    assert payload['metric']['name'] == '百人天吞吐量'
+    assert payload['trend'][0]['value'] == '12.5'
+    assert any("FROM metric_eav" in statement and "dimension_type='all'" in statement for statement in statements)
+    assert web_app.app.test_client().get('/api/metric-encyclopedia?metric=not-allowed').status_code == 404
+
+
+def test_given_a_metric_encyclopedia_user_when_the_workspace_loads_then_it_uses_the_shared_topbar_hero_and_navigation_system():
+    page = (ROOT / 'templates' / 'metric_encyclopedia.html').read_text()
+    styles = (ROOT / 'static' / 'metric_encyclopedia.css').read_text()
+
+    assert "filename='comparison.css'" in page
+    assert '<header class="topbar"><span>指标小百科</span>' in page
+    assert '<section class="hero encyclopedia-hero">' in page
+    assert 'encyclopedia-header' not in page and '.encyclopedia-header' not in styles
+    assert '.encyclopedia-hero' in styles and 'var(--surface)' in styles and 'var(--line)' in styles
 
 
 def test_given_a_workspace_page_when_the_brand_is_rendered_then_stella_is_the_product_and_agent_identity():
@@ -117,6 +200,25 @@ def test_given_a_pmo_user_when_the_command_center_is_opened_then_cross_system_fa
     assert '所有事项均为跨系统事实信号形成的治理候选项' in backend
     assert 'PMO_SIGNAL_CACHE_TTL_SECONDS = 60' in backend
     assert 'One database round-trip keeps the command center responsive' in backend
+
+
+def test_given_a_pmo_user_when_filtering_governance_workspaces_then_time_range_and_jira_backed_searchable_dimensions_are_available():
+    pmo_page = (ROOT / 'templates' / 'pmo_command.html').read_text()
+    risk_page = (ROOT / 'templates' / 'risk_actions.html').read_text()
+    pmo_source = (ROOT / 'static' / 'pmo_command.js').read_text()
+    risk_source = (ROOT / 'static' / 'risk_actions.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+
+    for page, prefix in ((pmo_page, 'pmo'), (risk_page, 'risk')):
+        assert f'id="{prefix}-start-filter" type="month"' in page
+        assert f'id="{prefix}-end-filter" type="month"' in page
+        assert 'data-range="3m"' in page and 'data-range="6m"' in page and 'data-range="all"' in page
+        assert 'list="' in page and '<datalist' in page
+    for source in (pmo_source, risk_source):
+        assert "['start'" in source and "['end'" in source
+        assert 'apply' in source and 'available_periods' in source
+    assert 'def governance_available_periods()' in backend and 'def governance_time_window()' in backend
+    assert "FROM jira_issues" in backend and "coalesce(nullif(project,''),'未分配项目集')" in backend
 
 
 def test_given_pmo_evidence_signals_when_a_manager_opens_the_action_center_then_each_candidate_has_source_facts_and_a_verification_boundary():

@@ -13,10 +13,20 @@
     { id:'process', label:'协作与过程治理', items:[['/meetings','会议治理'],['/knowledge-assets','产出物质量'],['/cmmi-assessment','CMMI 过程观察']] },
     { id:'delivery', label:'研发效能洞察', items:[['/delivery-efficiency','交付效能'],['/comparison','横向排名'],['/sa-rankings','SA 效能'],['/workforce/teams','团队容量']] },
     { id:'operations', label:'运行与发布治理', items:[['/ops-tickets','运维工单'],['/devops-tickets','DevOps 工单'],['/cab-releases','发布治理']] },
-    { id:'knowledge', label:'知识与智能体', items:[['/stella-research','星图智研'],['/knowledge-graph','知识图谱'],['/ai-admin?panel=workflows','智能体工作流']] },
+    { id:'knowledge', label:'知识与智能体', items:[['/stella-research','星图智研'],['/knowledge-graph','知识图谱'],['/metric-encyclopedia','指标小百科'],['/ai-admin?panel=workflows','智能体工作流']] },
     { id:'organization', label:'组织与账户基线', items:[['/workforce','人员与变动'],['/workforce/accounts','账户与导入']] },
-    { id:'control', label:'系统控制', items:[['/ai-admin?panel=models','模型配置'],['/ai-admin?panel=queues','队列监视'],['/ai-admin?panel=tokens','Token 监视']] },
+    { id:'control', label:'系统控制', items:[['/ai-admin?panel=models','模型配置'],['/ai-admin?panel=system','系统控制'],['/ai-admin?panel=queues','队列监视'],['/ai-admin?panel=tokens','Token 监视']] },
   ];
+  document.querySelectorAll('.app-content').forEach((content) => {
+    if (content.querySelector(':scope > .topbar')) return;
+    const pageHeader = content.querySelector(':scope > header');
+    const pageTitle = pageHeader?.querySelector('h1')?.textContent?.trim() || document.title.split('|')[0].trim() || '星图';
+    const topbar = document.createElement('header'); topbar.className = 'topbar';
+    const title = document.createElement('span'); title.textContent = pageTitle;
+    const actions = document.createElement('div'); actions.className = 'topbar-actions';
+    pageHeader?.querySelectorAll('.theme-switch, .admin-link').forEach((item) => actions.append(item));
+    topbar.append(title, actions); content.insertBefore(topbar, pageHeader || content.firstChild);
+  });
   const current = window.location.pathname + window.location.search;
   const navStateKey = 'stella-navigation-groups';
   let collapsed = {};
@@ -58,6 +68,27 @@
       window.dispatchEvent(new Event('themechange'));
     });
   });
+  const guideTarget = document.querySelector('.topbar-actions, .header-actions, .stella-topbar .header-actions');
+  if (guideTarget && !document.getElementById('user-guide-trigger')) {
+    const guideButton = document.createElement('button');
+    guideButton.id = 'user-guide-trigger'; guideButton.type = 'button'; guideButton.className = 'user-guide-trigger';
+    guideButton.textContent = '用户指引'; guideButton.setAttribute('aria-haspopup', 'dialog');
+    guideButton.setAttribute('aria-label', '打开用户指引'); guideTarget.prepend(guideButton);
+  }
+  if (!document.querySelector('link[data-user-guide-style]')) {
+    const guideStyle = document.createElement('link'); guideStyle.rel = 'stylesheet'; guideStyle.href = '/static/user_guide.css'; guideStyle.dataset.userGuideStyle = 'true'; document.head.append(guideStyle);
+  }
+  if (!document.querySelector('script[data-user-guide-script]')) {
+    const guideScript = document.createElement('script'); guideScript.src = '/static/user_guide.js'; guideScript.defer = true; guideScript.dataset.userGuideScript = 'true'; document.body.append(guideScript);
+  }
+  window.addEventListener('load', () => {
+    if (!document.querySelector('link[href*="ai_insights.css"]')) {
+      const aiStyle = document.createElement('link'); aiStyle.rel = 'stylesheet'; aiStyle.href = '/static/ai_insights.css'; aiStyle.dataset.aiInsightsStyle = 'true'; document.head.append(aiStyle);
+    }
+    if (!document.querySelector('script[src*="ai_insights.js"]')) {
+      const aiScript = document.createElement('script'); aiScript.src = '/static/ai_insights.js'; aiScript.dataset.aiInsightsScript = 'true'; document.body.append(aiScript);
+    }
+  }, { once:true });
   const legacyKnowledgeRefresh = { 'sync-system':'system', 'sync-cab':'cab' };
   Object.entries(legacyKnowledgeRefresh).forEach(([id, jobType]) => {
     const button = document.getElementById(id);

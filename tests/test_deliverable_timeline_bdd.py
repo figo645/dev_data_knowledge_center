@@ -25,6 +25,14 @@ def test_given_historical_uploaded_assets_when_the_asset_trend_loads_then_it_is_
     assert "evidence_date < delivery_bounds.end_month + interval '1 month'" in backend
 
 
+def test_given_the_asset_analytics_page_when_it_renders_then_the_timeline_is_the_full_width_primary_view_before_distributions():
+    page = (ROOT / 'templates' / 'knowledge_assets.html').read_text()
+    styles = (ROOT / 'static' / 'knowledge_assets.css').read_text()
+
+    assert page.index('asset-trend-hero') < page.index('产出物分布与趋势') < page.index('asset-chart-grid')
+    assert '.asset-trend-hero .asset-chart{height:400px' in styles
+
+
 def test_given_an_active_team_month_when_a_deliverable_is_generated_then_it_keeps_the_team_project_and_architect_mapping():
     rows = simulation.records([{
         'period_start': '2024-01-01', 'delivery_team': '团队 A',

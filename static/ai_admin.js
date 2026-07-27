@@ -5,7 +5,8 @@ let queueTimer;
 let modelProfiles = [];
 const adminPanel = new URLSearchParams(window.location.search).get('panel') || 'models';
 const panelCopy = {
-  models: ['模型配置', '管理模型连接、活动配置与 CMMI 目标等级。'],
+  models: ['模型配置', '管理模型连接、活动配置与服务连通性。'],
+  system: ['系统控制', '管理智能分析策略、页面隐私展示与组织过程目标。'],
   queues: ['队列监视', '查看并处理持续运行的 CMMI、知识刷新与知识关系任务。'],
   tokens: ['Token 监视', '聚合模型调用消耗、耗时与异常，支持日常容量观察。'],
   workflows: ['智能体工作流', '检查每个 AI 工作流的节点边界、运行记录与配置。'],
@@ -26,6 +27,21 @@ async function saveAiCapability(event) {
   const toggle = event.currentTarget; const wanted = toggle.checked; toggle.disabled = true;
   try { const response = await fetch('/api/admin/ai-capability', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:wanted})}); const data = await response.json(); if (!response.ok) throw new Error(data.error || '智能分析运行模式保存失败'); renderAiCapability(data); }
   catch (error) { toggle.checked = !wanted; setMessage('ai-capability-message', error.message, 'error'); }
+  finally { toggle.disabled = false; }
+}
+
+function renderPresentationMasking(config) {
+  const enabled = Boolean(config.enabled); byId('presentation-masking-toggle').checked = enabled;
+  byId('presentation-masking-title').textContent = enabled ? '页面脱敏模式已开启' : '页面脱敏模式已关闭';
+  byId('presentation-masking-description').textContent = enabled ? '当前浏览器的 HTML 与图表 API 数据会隐藏品牌名称。' : '当前浏览器显示原始页面文本。';
+  byId('presentation-masking-toggle-label').textContent = enabled ? '脱敏展示' : '原始展示';
+  setMessage('presentation-masking-message', config.notice || '', enabled ? 'reachable' : '');
+}
+async function loadPresentationMasking() { const response = await fetch('/api/admin/presentation-masking'); if (!response.ok) throw new Error('页面脱敏模式加载失败'); renderPresentationMasking(await response.json()); }
+async function savePresentationMasking(event) {
+  const toggle = event.currentTarget; const wanted = toggle.checked; toggle.disabled = true;
+  try { const response = await fetch('/api/admin/presentation-masking', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:wanted})}); const data = await response.json(); if (!response.ok) throw new Error(data.error || '页面脱敏模式保存失败'); renderPresentationMasking(data); window.setTimeout(() => window.location.reload(), 120); }
+  catch (error) { toggle.checked = !wanted; setMessage('presentation-masking-message', error.message, 'error'); }
   finally { toggle.disabled = false; }
 }
 
@@ -131,7 +147,7 @@ function configurePanel() {
   return selected;
 }
 
-byId('check-model').addEventListener('click',checkModel); byId('save-cmmi-target').addEventListener('click',saveCmmiTarget); byId('refresh-queues').addEventListener('click',loadQueues); byId('open-model-profile').addEventListener('click',()=>openProfileDialog()); byId('model-profile-form').addEventListener('submit',saveModelProfile); byId('ai-capability-toggle').addEventListener('change',saveAiCapability);
+byId('check-model').addEventListener('click',checkModel); byId('save-cmmi-target').addEventListener('click',saveCmmiTarget); byId('refresh-queues').addEventListener('click',loadQueues); byId('open-model-profile').addEventListener('click',()=>openProfileDialog()); byId('model-profile-form').addEventListener('submit',saveModelProfile); byId('ai-capability-toggle').addEventListener('change',saveAiCapability); byId('presentation-masking-toggle').addEventListener('change',savePresentationMasking);
 byId('queue-rows').addEventListener('click',(event)=>{const button=event.target.closest('[data-queue-action]'); if(button) queueAction(button);}); byId('workflow').addEventListener('click',(event)=>{const card=event.target.closest('[data-workflow]'); if(card) showWorkflow(card.dataset.workflow).catch((error)=>window.alert(error.message));});
 window.addEventListener('resize',()=>Object.values(charts).forEach((instance)=>instance.resize()));
 window.addEventListener('themechange',()=>{
@@ -143,9 +159,11 @@ async function loadWorkflows() { const response = await fetch('/api/admin/agent-
 
 const selectedPanel = configurePanel();
 const initialLoaders = selectedPanel === 'overview'
-  ? [loadUsage(), loadWorkflows(), loadModelConfig(), loadAiCapability(), loadCmmiTarget(), loadQueues()]
+  ? [loadUsage(), loadWorkflows(), loadModelConfig(), loadAiCapability(), loadPresentationMasking(), loadCmmiTarget(), loadQueues()]
   : selectedPanel === 'models'
-    ? [loadModelConfig(), loadAiCapability(), loadCmmiTarget()]
+    ? [loadModelConfig()]
+    : selectedPanel === 'system'
+      ? [loadAiCapability(), loadPresentationMasking(), loadCmmiTarget()]
     : selectedPanel === 'queues'
       ? [loadQueues()]
       : selectedPanel === 'tokens'

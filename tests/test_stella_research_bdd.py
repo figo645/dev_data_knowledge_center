@@ -7,6 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import app as web_app
 import stella_research as research
+from llm_insights import _stella_rule_analysis as research_fallback
 
 
 def test_given_a_research_question_when_routed_then_only_predefined_domains_are_selected():
@@ -70,10 +71,71 @@ def test_given_research_page_when_opened_then_navigation_and_fixed_router_ui_are
     assert "['/stella-research','星图智研']" in navigation
     assert 'NLP' not in source
     assert 'research-grain' not in page.get_data(as_text=True)
-    assert '今天想研究什么？' in page.get_data(as_text=True)
+    assert '你可以这样问' in page.get_data(as_text=True)
+    assert all(label in page.get_data(as_text=True) for label in ['最近的吞吐量和缺陷率趋势有什么变化？', '当前周期各交付团队的表现如何分布？', '百人天吞吐量和缺陷率分别是什么意思？'])
     assert '查看事实范围与来源' in source
     assert '分析过程' in source
     assert 'chain-of-thought' not in source
+
+
+def test_given_the_model_is_disabled_when_a_fixed_research_mode_runs_then_real_fact_content_is_returned():
+    context = {
+        'assessment_kind': 'stella_research', 'scope': {'period_label': '2026-04'},
+        'route_trace': ['交付效率', '横向比较'],
+        'facts': [
+            {'source': '统一交付指标 EAV', 'periods': [
+                {'period_label': '2026-03', 'throughput': 12, 'defect_rate': 0.8},
+                {'period_label': '2026-04', 'throughput': 15, 'defect_rate': 0.5},
+            ]},
+            {'source': '统一交付指标 EAV', 'teams': [
+                {'team': '团队 A', 'throughput': 18, 'defect_rate': 0.2},
+                {'team': '团队 B', 'throughput': 11, 'defect_rate': 1.1},
+            ]},
+        ],
+    }
+    result = research_fallback(context, '已基于受控事实、规则与已检索证据生成结论。')
+    assert '2026-04 吞吐量 15.00' in result
+    assert '团队 A' in result and '团队 B' in result
+
+
+def test_given_a_user_selects_each_research_mode_when_the_request_is_sent_then_it_uses_fixed_topics_with_the_shared_api():
+    source = (ROOT / 'static' / 'stella_research.js').read_text()
+    assert "topics: ['delivery', 'quality']" in source
+    assert "topics: ['comparison', 'delivery', 'quality']" in source
+    assert "topics: ['glossary']" in source
+    assert "topics: ['delivery', 'quality', 'comparison', 'sa_ranking', 'risk_actions']" in source
+    assert "topics: ['people']" in source
+    assert "topics:selected?.topics || []" in source
+
+
+def test_given_a_glossary_or_people_question_when_routed_then_the_deterministic_api_adapters_are_selected():
+    assert research.route_intents('请解释指标计算公式', ['glossary']) == ['glossary']
+    assert research.route_intents('查询王工的人员信息', ['people']) == ['people']
+
+
+def test_given_a_glossary_question_when_facts_are_collected_then_the_governed_encyclopedia_provider_is_used():
+    entries = [{'id':'throughput', 'name':'百人天吞吐量', 'formula':'受管公式', 'definition':'受管定义'}]
+    routes, trace, facts = research.collect_facts(lambda _sql: [], lambda value: repr(value), '解释吞吐量',
+        {'grain':'month', 'period':'2026-04-01'}, ['glossary'], encyclopedia_provider=lambda: entries)
+    assert routes == ['glossary'] and trace == ['指标小百科']
+    assert facts[0]['source'] == '指标小百科'
+    assert facts[0]['definitions'] == entries
+
+
+def test_given_a_chatbi_research_result_when_it_contains_facts_then_echarts_visuals_are_rendered_and_persisted():
+    page = (ROOT / 'templates' / 'stella_research.html').read_text()
+    source = (ROOT / 'static' / 'stella_research.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+    assert "filename='echarts.min.js'" in page
+    assert 'const renderBiCharts' in source
+    assert "'交付与质量趋势'" in source
+    assert "'团队横向分布'" in source
+    assert "name:'百人天吞吐量',type:'bar'" in source
+    assert "name:'百人天缺陷率',type:'bar'" in source
+    assert "'人员与变动快照'" in source
+    assert "'指标小百科口径关系'" in source
+    assert 'facts:complete.facts || []' in source
+    assert "'facts':context['facts']" in backend
 
 
 def test_given_research_workspace_when_rendered_then_it_loads_the_shared_application_shell_layout():

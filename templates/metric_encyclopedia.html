@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>星图 Stella | 指标小百科</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='comparison.css') }}"><link rel="stylesheet" href="{{ url_for('static', filename='admin_navigation.css') }}"><link rel="stylesheet" href="{{ url_for('static', filename='theme.css') }}"><link rel="stylesheet" href="{{ url_for('static', filename='metric_encyclopedia.css') }}">
+</head>
+<body data-default-theme="light">
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="主导航"><a class="brand" href="/"><strong class="brand-primary">星图</strong><span class="brand-secondary">Stella <i class="brand-mark" aria-hidden="true">*</i></span></a><nav><a class="nav-item active" aria-current="page" href="/metric-encyclopedia">指标小百科</a></nav></aside>
+    <div class="app-content">
+      <header class="topbar"><span>指标小百科</span><div class="topbar-actions"><div class="theme-switch" role="group" aria-label="界面主题"><button type="button" data-theme-choice="light">白色</button><button type="button" data-theme-choice="dark">黑暗</button></div><a class="admin-link" href="/ai-admin">Stella</a></div></header>
+      <main>
+        <section class="hero encyclopedia-hero"><p>METRIC GOVERNANCE CATALOG</p><h1>指标小百科</h1><p>统一指标语言、标准口径和系统事实出处，让每一次跨团队的治理讨论都能回到同一个事实基线。</p></section>
+        <section class="encyclopedia-overview" aria-label="指标小百科概览"><div><span class="overview-label">受管指标</span><strong id="metric-count">--</strong><small>统一定义、计算口径和事实来源</small></div><div><span class="overview-label">指标范围</span><strong>研发 · 协作 · 过程</strong><small>指标在不同页面被复用，口径保持一致</small></div><div><span class="overview-label">月度事实</span><strong>组织级 EAV</strong><small>详情中的曲线均可回溯到数据表</small></div></section>
+        <section class="encyclopedia-controls" aria-label="检索指标"><label for="metric-search">查找指标<input id="metric-search" type="search" placeholder="名称、类别、标准或出处"></label><div id="metric-categories" class="category-strip" role="group" aria-label="指标类别"></div></section>
+        <section class="metric-library" aria-label="指标目录"><div class="library-heading"><div><p class="eyebrow">GOVERNED DEFINITIONS</p><h2>指标目录</h2></div><p id="metric-result-count" aria-live="polite"></p></div><div id="metric-grid" class="metric-grid"></div></section>
+      </main>
+    </div>
+  </div>
+  <dialog id="metric-dialog" class="metric-dialog" aria-labelledby="metric-dialog-title"><form method="dialog"><div class="dialog-title"><div><p id="metric-dialog-category" class="dialog-kicker"></p><h2 id="metric-dialog-title">指标详情</h2></div><button value="cancel" aria-label="关闭指标详情">x</button></div><div class="metric-dialog-layout"><section class="metric-reading"><dl class="metric-facts"><div><dt>行业标准</dt><dd id="metric-standard"></dd></div><div><dt>系统出处</dt><dd id="metric-source"></dd></div><div><dt>计算方法</dt><dd id="metric-formula"></dd></div></dl><section><h3>指标定义</h3><p id="metric-definition"></p></section><section><h3>从哪里来</h3><p id="metric-history"></p></section><a id="metric-page-link" class="metric-page-link" href="#">打开查看页面 <span aria-hidden="true">→</span></a></section><section class="metric-trend-panel"><div class="trend-heading"><div><p class="dialog-kicker">ORGANIZATION MONTHLY BASELINE</p><h3>当前组织月度均值</h3></div><span id="metric-trend-unit" class="unit-chip"></span></div><div class="trend-summary"><div><span>均值</span><strong id="metric-average">--</strong></div><div><span>最低</span><strong id="metric-minimum">--</strong></div><div><span>最高</span><strong id="metric-maximum">--</strong></div></div><div id="metric-trend-chart" class="metric-trend-chart" role="img" aria-label="当前组织的指标月度均值趋势"></div><p id="metric-trend-note" class="trend-note"></p></section></div></form></dialog>
+  <script src="{{ url_for('static', filename='echarts.min.js') }}"></script><script src="{{ url_for('static', filename='theme.js') }}"></script><script src="{{ url_for('static', filename='metric_encyclopedia.js') }}"></script>
+</body>
+</html>

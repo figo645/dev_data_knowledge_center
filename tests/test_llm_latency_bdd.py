@@ -71,6 +71,55 @@ def test_given_any_chart_when_gemma_is_slow_then_shared_ui_api_has_no_abort_and_
     assert "Gemma" not in source
     assert "message.data.model" in source
 
+
+def test_given_model_capability_state_when_an_insight_dialog_opens_then_its_generation_step_matches_the_actual_execution_mode():
+    source = (Path(__file__).resolve().parents[1] / "static" / "ai_insights.js").read_text()
+    assert "setModelStepLabel(dialog, modelEnabled)" in source
+    assert "'请求所选模型生成结论'" in source
+    assert "'通过算法生成结论'" in source
+    assert "已通过算法与受控事实生成结论" in source
+    assert "算法与检索 未返回结果" not in source
+
+
+def test_given_an_echarts_page_without_a_hand_authored_button_when_loaded_then_the_shared_insight_button_is_added_once():
+    source = (Path(__file__).resolve().parents[1] / "static" / "ai_insights.js").read_text()
+    theme = (Path(__file__).resolve().parents[1] / "static" / "theme.js").read_text()
+    assert "function enablePageChartInsights()" in source
+    assert "document.querySelectorAll('[id$=\"-chart\"], #chart')" in source
+    assert "wrap.querySelector('.chart-action')" in source
+    assert "window.enablePageChartInsights = enablePageChartInsights" in source
+    assert 'script[src*="ai_insights.js"]' in theme
+
+
+def test_given_a_hand_authored_chart_button_when_clicked_then_its_live_echarts_series_are_merged_into_the_analysis_context():
+    source = (Path(__file__).resolve().parents[1] / "static" / "ai_insights.js").read_text()
+    assert "const chartContext = element ? chartContextFromElement(element) : {};" in source
+    assert "series:chartContext.series || supplied.series || []" in source
+    assert "categories:chartContext.categories || supplied.categories || []" in source
+
+
+def test_given_an_ops_chart_when_algorithmic_analysis_is_used_then_the_fixed_template_uses_only_ops_series_not_delivery_metrics():
+    result = insights._fallback({
+        'assessment_kind': 'chart_insight', 'title': '运维工单运行态势',
+        'categories': ['2026-03', '2026-04'],
+        'series': [
+            {'name':'工单量', 'data':[18, 24]},
+            {'name':'已解决量', 'data':[14, 19]},
+            {'name':'逾期率', 'data':[0.12, 0.18]},
+        ],
+    }, disabled=True)
+    text = result['text']
+    assert all(label in text for label in ['现状：', '同周期或历史对比：', '可验证假设：', '建议动作：', '数据边界：'])
+    assert '工单量为 24.00' in text and '逾期率为 0.18' in text
+    assert '百人天吞吐量' not in text and '百人天缺陷率' not in text
+    assert '逾期和在途工单' in text
+
+
+def test_given_any_chart_when_a_model_is_available_then_the_prompt_requires_the_same_fixed_chart_template():
+    prompt = insights._prompt({'assessment_kind':'chart_insight', 'title':'发布治理', 'series':[]})
+    assert '现状；同周期或历史对比；可验证假设；建议动作；数据边界' in prompt
+    assert '不得将交付吞吐量、缺陷率或其他不在图中的指标套入结论' in prompt
+
 def test_given_model_fallback_when_chart_api_returns_then_response_has_a_stable_contract(monkeypatch):
     monkeypatch.setattr(web_app, "analyze", lambda context: {
         "mode": "fallback", "text": "规则解读", "request_id": "llm_contract123", "warning": "model unavailable",
@@ -96,7 +145,7 @@ def test_given_global_ai_policy_is_disabled_when_any_analysis_is_requested_then_
     events = list(insights.analyze_stream({"title":"月度趋势", "throughput":20, "defects":1}))
 
     assert result["mode"] == "fallback"
-    assert "全局模型能力已关闭" in result["warning"]
+    assert result["warning"] == insights.ALGORITHMIC_NOTICE
     assert [item["event"] for item in events] == ["meta", "complete"]
     assert events[-1]["data"]["provider"] == "algorithmic"
     assert calls and all(item[0][1] == "algorithmic" for item in calls)
@@ -122,7 +171,7 @@ def test_given_admin_disables_ai_when_chart_and_stella_are_called_then_the_polic
     assert any("ai_capability_mode" in statement for statement in statements)
     assert chart.status_code == 200
     assert chart.get_json()["provider"] == "algorithmic"
-    assert "全局模型能力已关闭" in chart.get_json()["warning"]
+    assert chart.get_json()["warning"] == insights.ALGORITHMIC_NOTICE
 
 def test_given_admin_model_panel_when_rendered_then_it_exposes_one_global_persisted_ai_policy_switch():
     page = (Path(__file__).resolve().parents[1] / 'templates' / 'ai_admin.html').read_text()
