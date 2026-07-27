@@ -122,6 +122,7 @@ def test_given_a_workspace_user_when_user_guidance_is_opened_then_they_can_choos
     assert '功能走马灯' in source and '全页面导览' in source
     assert "path:'/delivery-efficiency'" in source and "path:'/stella-research'" in source and "path:'/pmo-command'" in source and "path:'/retrospectives'" in source and "path:'/ai-admin?panel=system'" in source
     assert '让每一张图都能说明自己' in source and '图表即问即答' in source
+    assert '标题、段落、项目符号和编号会自动排版' in source
     assert 'target.scrollIntoView' in source and 'guide-spotlight' in source and 'guide-caption' in source
     assert '退出导览' in source and "event.key === 'Escape'" in source and 'prefers-reduced-motion' in source
     assert '.guide-showcase' in styles and '.guide-choice-grid' in styles and '.guide-spotlight' in styles
@@ -136,6 +137,29 @@ def test_given_a_new_pmo_workspace_when_it_is_released_then_navigation_overview_
     assert "['/retrospectives','复盘']" in navigation
     assert 'href="/retrospectives"' in overview and '复盘与组织学习' in overview
     assert "path:'/retrospectives'" in guide and '让每一次复盘成为下一次交付的证据' in guide and '先处理事项，再补充组织证据' in guide
+
+
+def test_given_a_workspace_is_available_in_navigation_when_the_overview_is_rendered_then_it_has_a_direct_entry_inside_the_single_architecture_map():
+    overview = (ROOT / 'templates' / 'stella_overview.html').read_text()
+    expected_workspaces = [
+        '/pmo-command', '/risk-actions', '/retrospectives',
+        '/meetings', '/knowledge-assets', '/cmmi-assessment',
+        '/delivery-efficiency', '/comparison', '/sa-rankings', '/workforce/teams',
+        '/ops-tickets', '/devops-tickets', '/cab-releases',
+        '/stella-research', '/knowledge-graph', '/metric-encyclopedia', '/ai-admin?panel=workflows',
+        '/workforce', '/workforce/accounts',
+        '/ai-admin?panel=models', '/ai-admin?panel=system', '/ai-admin?panel=queues', '/ai-admin?panel=tokens',
+    ]
+    assert overview.count('class="architecture-board"') == 1
+    assert 'workspace-index' not in overview
+    assert 'card-links' in overview and 'PMO 治理闭环' in overview
+    assert 'ANALYSIS AGENT' in overview and 'CHARTBI' not in overview
+    assert all(label in overview for label in ('产出物质量', 'CMMI 过程观察', '人员与变动', '账户与导入'))
+    assert '组织与账户' in overview and 'href="/workforce">人员与变动</a><a href="/workforce/accounts">账户与导入</a>' in overview
+    assert '协作治理' in overview and 'href="/meetings#meeting-governance">会议治理</a>' in overview
+    assert "['/meetings','沟通管理']" in (ROOT / 'static' / 'theme.js').read_text()
+    for path in expected_workspaces:
+        assert f'href="{path}"' in overview
 
 
 def test_given_project_and_delivery_team_filters_when_any_governance_workspace_is_used_then_they_share_one_valid_jira_relationship_set():
@@ -262,7 +286,7 @@ def test_given_a_user_opens_the_homepage_when_the_stella_architecture_is_rendere
     assert 'AI-NATIVE PMO GOVERNANCE ARCHITECTURE' in page and '从信息噪音走向治理闭环' in page
     assert 'PMO 治理闭环' in page and '事实</li><li>洞察</li><li>判断</li><li>行动</li><li>复盘' in page
     assert '智能分析与解释' in page and '图表智能解读' in page and '图表即问即答' in page
-    assert '.architecture-card:focus-visible' in styles
+    assert '.card-primary:focus-visible' in styles and '.card-links a:focus-visible' in styles
     assert '.architecture-layer{display:grid;grid-template-columns:148px repeat(4,minmax(0,1fr))' in styles
     assert '.constellation' not in styles and 'orbit-line' not in page
     assert 'linear-gradient' not in styles

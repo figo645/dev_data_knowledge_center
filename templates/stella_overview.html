@@ -6,6 +6,7 @@
   <link rel="stylesheet" href="{{ url_for('static', filename='comparison.css') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='theme.css') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='stella_overview.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='stella_overview_workspace.css') }}">
 </head>
 <body data-default-theme="dark">
   <div class="app-shell">
@@ -23,24 +24,25 @@
           <div class="architecture-heading"><p class="architecture-label">AI-NATIVE PMO GOVERNANCE ARCHITECTURE</p><span>点击任一能力卡进入对应工作区</span></div>
           <div class="architecture-layer evidence-layer">
             <div class="layer-label"><span>01</span><div><strong>数据与证据</strong><small>统一事实层</small></div></div>
-            <a class="architecture-card" href="/delivery-efficiency"><span class="card-code">EFFICIENCY</span><strong>研发效能</strong><small>吞吐量、缺陷率、容量与团队比较</small></a>
-            <a class="architecture-card" href="/meetings"><span class="card-code">COLLABORATION</span><strong>协作与过程</strong><small>会议治理、产出物与 CMMI 过程证据</small></a>
-            <a class="architecture-card" href="/ops-tickets"><span class="card-code">OPERATIONS</span><strong>运行与发布</strong><small>运维、DevOps 工单与 CAB 发布记录</small></a>
-            <a class="architecture-card" href="/knowledge-graph"><span class="card-code">KNOWLEDGE</span><strong>知识证据</strong><small>向量化内容、关系和可追溯来源</small></a>
+            <article class="architecture-card"><a class="card-primary" href="/delivery-efficiency"><span class="card-code">EFFICIENCY</span><strong>交付效能</strong><small>吞吐量、缺陷率与完成规模</small></a><nav class="card-links" aria-label="研发效能工作区"><a href="/comparison">横向排名</a><a href="/sa-rankings">SA 效能</a><a href="/workforce/teams">团队容量</a></nav></article>
+            <article class="architecture-card"><a class="card-primary" href="/meetings"><span class="card-code">COLLABORATION</span><strong>协作治理</strong><small>沟通、会议与过程协同</small></a><nav class="card-links" aria-label="协作治理工作区"><a href="/meetings">沟通管理</a><a href="/meetings#meeting-governance">会议治理</a><a href="/knowledge-assets">产出物质量</a><a href="/cmmi-assessment">CMMI 过程观察</a></nav></article>
+            <article class="architecture-card"><a class="card-primary" href="/ops-tickets"><span class="card-code">OPERATIONS</span><strong>运行与发布</strong><small>服务问题与工程变更</small></a><nav class="card-links" aria-label="运行与发布工作区"><a href="/devops-tickets">DevOps 工单</a><a href="/cab-releases">发布治理</a></nav></article>
+            <article class="architecture-card"><a class="card-primary" href="/workforce"><span class="card-code">ORGANIZATION</span><strong>组织与账户</strong><small>人员、团队与账户治理基线</small></a><nav class="card-links" aria-label="组织与账户工作区"><a href="/workforce">人员与变动</a><a href="/workforce/accounts">账户与导入</a></nav></article>
           </div>
-          <a class="governance-core" href="/pmo-command"><div><span class="core-code">STELLA GOVERNANCE OS</span><h2>PMO 治理闭环</h2><p>把多源事实转化为有边界的洞察、判断、行动与复盘。</p></div><ol aria-label="PMO 治理闭环步骤"><li>事实</li><li>洞察</li><li>判断</li><li>行动</li><li>复盘</li></ol><span class="core-action">进入项目状态</span></a>
+          <section class="governance-core" aria-label="PMO 治理闭环"><div><span class="core-code">STELLA GOVERNANCE OS</span><h2>PMO 治理闭环</h2><p>把多源事实转化为有边界的洞察、判断、行动与复盘。</p></div><ol aria-label="PMO 治理闭环步骤"><li>事实</li><li>洞察</li><li>判断</li><li>行动</li><li>复盘</li></ol><span class="core-action">治理由证据驱动</span></section>
           <div class="architecture-layer intelligence-layer">
-            <div class="layer-label"><span>02</span><div><strong>智能分析与解释</strong><small>图表即问即答</small></div></div>
-            <a class="architecture-card" href="/delivery-efficiency"><span class="card-code">CHARTBI</span><strong>图表智能解读</strong><small>每张图基于自身序列、范围与口径生成固定模板解读</small></a>
-            <a class="architecture-card" href="/stella-research"><span class="card-code">RESEARCH</span><strong>星图智研</strong><small>用自然语言追问趋势、分布、人员与综合治理信号</small></a>
-            <a class="architecture-card" href="/metric-encyclopedia"><span class="card-code">METRIC</span><strong>指标小百科</strong><small>统一定义、公式、出处、历史说明与组织基线</small></a>
-            <a class="architecture-card" href="/ai-admin?panel=workflows"><span class="card-code">AGENT</span><strong>智能体工作流</strong><small>算法或模型均在受控事实边界内执行并可审计</small></a>
+            <div class="layer-label"><span>02</span><div><strong>智能分析与解释</strong><small>图表即问即答 · 受控智能层</small></div></div>
+            <article class="architecture-card"><a class="card-primary" href="/delivery-efficiency"><span class="card-code">ANALYSIS AGENT</span><strong>图表智能解读智能体</strong><small>当前范围的现状、对比与建议</small></a></article>
+            <article class="architecture-card"><a class="card-primary" href="/stella-research"><span class="card-code">RESEARCH</span><strong>星图智研</strong><small>问答追问与正式治理报告</small></a></article>
+            <article class="architecture-card"><a class="card-primary" href="/knowledge-graph"><span class="card-code">KNOWLEDGE</span><strong>知识与口径</strong><small>证据关系、来源与定义</small></a><nav class="card-links" aria-label="知识与口径工作区"><a href="/metric-encyclopedia">指标小百科</a></nav></article>
+            <article class="architecture-card"><a class="card-primary" href="/ai-admin?panel=workflows"><span class="card-code">WORKFLOW</span><strong>智能体工作流</strong><small>节点、边界与运行审计</small></a></article>
           </div>
           <div class="architecture-layer workspace-layer">
-            <div class="layer-label"><span>03</span><div><strong>治理工作区</strong><small>从信号到闭环</small></div></div>
-            <a class="architecture-card emphasis-card" href="/pmo-command"><span class="card-code">COMMAND</span><strong>项目状态</strong><small>跨项目状态汇总、事实分层与管理视图</small></a>
-            <a class="architecture-card emphasis-card" href="/risk-actions"><span class="card-code">ACTION</span><strong>风险与行动</strong><small>候选信号、来源证据、核验与派发</small></a>
-            <a class="architecture-card emphasis-card" href="/retrospectives"><span class="card-code">LEARNING</span><strong>复盘与组织学习</strong><small>纪要入库、行动闭环与阶段性组织材料</small></a>
+            <div class="layer-label"><span>03</span><div><strong>治理与控制</strong><small>闭环执行面</small></div></div>
+            <article class="architecture-card emphasis-card"><a class="card-primary" href="/pmo-command"><span class="card-code">COMMAND</span><strong>项目状态</strong><small>跨项目事实汇总与管理视图</small></a></article>
+            <article class="architecture-card emphasis-card"><a class="card-primary" href="/risk-actions"><span class="card-code">ACTION</span><strong>风险与行动</strong><small>候选信号、责任、核验与派发</small></a></article>
+            <article class="architecture-card emphasis-card"><a class="card-primary" href="/retrospectives"><span class="card-code">LEARNING</span><strong>复盘与组织学习</strong><small>组织材料、经验沉淀与回看</small></a></article>
+            <article class="architecture-card emphasis-card"><a class="card-primary" href="/ai-admin?panel=system"><span class="card-code">CONTROL PLANE</span><strong>系统控制面</strong><small>策略、模型、队列与成本审计</small></a><nav class="card-links" aria-label="系统控制工作区"><a href="/ai-admin?panel=models">模型配置</a><a href="/ai-admin?panel=queues">队列监视</a><a href="/ai-admin?panel=tokens">Token 监视</a></nav></article>
           </div>
         </section>
 

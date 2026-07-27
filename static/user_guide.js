@@ -11,7 +11,7 @@
     { path:'/risk-actions', selector:'.governance-filter-bar, #risk-action-rows', eyebrow:'08 · 风险与行动', title:'把候选事项沉淀为可执行闭环', body:'风险事项有明确的派发、接受、处理中、待验证和关闭状态，责任和历史记录可回溯。' },
     { path:'/retrospectives', selector:'.retro-wizard', eyebrow:'09 · 复盘与组织学习', title:'先处理事项，再补充组织证据', body:'复盘从候选事项开始：先选择需要回看的问题，再完成派发、验证或关闭；会议纪要在最后按需归档，阶段结论只汇总本次选中的事项。' },
     { path:'/metric-encyclopedia', selector:'.metric-library, .encyclopedia-overview', eyebrow:'10 · 指标治理', title:'统一指标语言和系统出处', body:'每一个指标都有标准、计算方法、来源表、历史说明和月度组织基线；星图智研的名词解释直接使用这里的受管知识。' },
-    { path:'/stella-research', selector:'.research-chat', eyebrow:'11 · 星图智研', title:'从问题到图表的 ChatBI 研究', body:'可直接点击即用问题，或用自然语言追问趋势、团队分布、指标定义、综合评估和人员信息。回答会结合受控事实生成图表与固定结构解读。' },
+    { path:'/stella-research', selector:'.research-chat', eyebrow:'11 · 星图智研', title:'从问题到图表的 ChatBI 研究', body:'可直接点击即用问题，或用自然语言追问趋势、团队分布、指标定义、综合评估和人员信息。回答只结合受控事实生成图表与固定结构解读；标题、段落、项目符号和编号会自动排版，流式输出完成后即呈现为可阅读的 HTML 内容。' },
     { path:'/knowledge-graph', selector:'#knowledge-graph, .knowledge-graph', eyebrow:'12 · 知识与智能体', title:'把证据沉淀成可检索知识', body:'知识图谱连接不同来源的结构化证据，智能体只在受控事实范围内帮助归纳和研究。' },
     { path:'/ai-admin?panel=system', selector:'[data-admin-panel="system"]', eyebrow:'13 · 系统控制', title:'按策略控制智能与隐私', body:'在系统控制中管理模型调用模式、页面脱敏和 CMMI 目标；关闭模型后，图表和 ChatBI 仍基于算法、规则与受控事实生成结论。' },
   ];

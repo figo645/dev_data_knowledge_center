@@ -40,7 +40,7 @@ def route_intents(question, requested=()):
     # Do not silently widen it just because the prose repeats another metric word.
     selected = list(dict.fromkeys(key for key in requested if key in allowed))
     if selected:
-        return selected[:5]
+        return selected[:12]
     found = [key for key, _, terms in TOPICS if any(term in lowered for term in terms)]
     # A question without an obvious domain still has an auditable default.
     return list(dict.fromkeys(found or ["delivery", "quality"]))[:5]

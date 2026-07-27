@@ -205,3 +205,23 @@ CREATE TABLE IF NOT EXISTS stella_research_messages (
 );
 CREATE INDEX IF NOT EXISTS stella_research_messages_conversation_idx
     ON stella_research_messages (conversation_id, id);
+
+CREATE TABLE IF NOT EXISTS stella_report_tasks (
+    task_id text PRIMARY KEY,
+    client_id text NOT NULL,
+    report_type text NOT NULL,
+    title text NOT NULL,
+    execution_mode text NOT NULL CHECK (execution_mode IN ('algorithm', 'llm')),
+    status text NOT NULL,
+    phase text NOT NULL DEFAULT 'queued',
+    progress integer NOT NULL DEFAULT 0,
+    scope jsonb NOT NULL DEFAULT '{}'::jsonb,
+    report_content text,
+    source_summary jsonb NOT NULL DEFAULT '{}'::jsonb,
+    request_id text,
+    error_message text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    completed_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS stella_report_tasks_client_idx
+    ON stella_report_tasks (client_id, created_at DESC);

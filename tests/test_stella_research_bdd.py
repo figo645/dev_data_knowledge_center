@@ -1,13 +1,15 @@
 """BDD contracts for the fixed-route Stella Research agent."""
 from pathlib import Path
 import json
+import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import app as web_app
 import stella_research as research
-from llm_insights import _stella_rule_analysis as research_fallback
+from llm_insights import _stella_rule_analysis as research_fallback, _prompt, _report_evidence_brief
+from llm_insights import _stella_report_rule_analysis as report_fallback
 
 
 def test_given_a_research_question_when_routed_then_only_predefined_domains_are_selected():
@@ -183,3 +185,108 @@ def test_given_the_research_workspace_when_rendered_then_it_has_a_persistent_his
     assert 'stella-research-history' not in source
     assert 'CREATE TABLE IF NOT EXISTS stella_research_conversations' in schema
     assert 'CREATE TABLE IF NOT EXISTS stella_research_messages' in schema
+
+
+def test_given_the_stella_workspace_when_opened_then_qa_and_report_task_modes_use_one_execution_contract():
+    page = (ROOT / 'templates' / 'stella_research.html').read_text()
+    source = (ROOT / 'static' / 'stella_research.js').read_text()
+    assert 'data-workspace-mode="qa"' in page
+    assert 'data-workspace-mode="task"' in page
+    assert '规则化正式编制' in page and '模型专家增强编制' in page
+    assert 'monthly_project_report' in page and 'annual_project_management_report' in page
+    assert '/api/stella-research/tasks' in source
+    assert 'execution_mode:state.executionMode' in source
+
+
+def test_given_a_report_task_when_algorithm_mode_is_selected_then_a_bounded_report_uses_only_collected_facts():
+    context = {
+        'assessment_kind':'stella_report', 'scope':{'period_label':'2026-04'}, 'route_trace':['交付效率','质量与缺陷'],
+        'report_sections':['执行摘要','交付与质量','项目状态与关键风险','数据边界'],
+        'facts':[{'source':'统一交付指标 EAV','periods':[{'period_label':'2026-04','delivery_count':12,'story_points':40,'throughput':30,'defect_rate':2}]}],
+    }
+    report = report_fallback(context, '已基于受控事实、规则与已检索证据生成结论。')
+    assert '2026-04 完成交付 12 项' in report
+    assert '数据边界' in report
+    assert 'CMMI 定级' not in report
+
+
+def test_given_model_configuration_when_stella_starts_then_gemma_is_the_active_default_without_exposing_credentials():
+    config = json.loads((ROOT / 'llm_config.json').read_text())
+    assert config['active_profile_id'] == 'gemma4-31b-q4km'
+    assert next(item for item in config['profiles'] if item['id'] == 'gemma4-31b-q4km')['model'] == 'gemma4:31b-it-q4_K_M'
+    assert 'stella_report_generation' in (ROOT / 'llm_insights.py').read_text()
+    assert 'CREATE TABLE IF NOT EXISTS stella_report_tasks' in (ROOT / 'schema.sql').read_text()
+
+
+def test_given_a_model_report_when_inference_falls_back_then_the_report_discloses_requested_and_actual_compilation_modes():
+    backend = (ROOT / 'app.py').read_text()
+    source = (ROOT / 'static' / 'stella_research.js').read_text()
+    assert "completed_with_fallback" in backend
+    assert "'requested_mode':context['execution_mode']" in backend
+    assert "'actual_mode':actual_mode" in backend
+    assert '请求方式' in source and '实际方式' in source
+    assert '模型专家编制未获得最终响应' in source
+
+
+def test_given_a_model_expert_report_task_when_gemma_is_used_then_the_task_aggregates_the_streaming_final_content():
+    backend = (ROOT / 'app.py').read_text()
+    assert 'for item in analyze_stream(context)' in backend
+    assert "phase='generation',progress=62" in backend
+    assert "streamed_parts.append" in backend
+    assert "result['analysis'] = ''.join(streamed_parts).strip()" in backend
+    assert "Progress represents received public output" in backend
+
+
+def test_given_a_large_report_context_when_prompted_then_only_a_bounded_evidence_brief_reaches_gemma():
+    context = {'assessment_kind':'stella_report','report_template':'本月项目月报','report_sections':['执行摘要'],
+               'facts':[{'source':'统一交付指标 EAV','periods':[{'period_label':str(index),'throughput':index} for index in range(12)],
+                         'teams':[{'team':str(index)} for index in range(20)]}], 'knowledge_context':[{'title':'K','content':'x' * 900}], 'scope':{}}
+    brief = _report_evidence_brief(context)
+    item = brief['precomputed_management_facts'][0]
+    assert item['computed_trend']['period_count'] == 12
+    assert item['computed_comparison']['team_count'] == 20
+    assert 'teams' not in item and 'periods' not in item
+    prompt = _prompt(context)
+    assert 'precomputed_management_facts' in prompt
+    assert '不得要求或自行重算原始数据' in prompt
+
+
+def test_given_a_completed_report_when_rendered_then_it_has_structured_sections_metric_cards_and_pdf_export():
+    source = (ROOT / 'static' / 'stella_research.js').read_text()
+    styles = (ROOT / 'static' / 'stella_research.css').read_text()
+    assert 'const headings =' in source
+    assert 'report-section' in source and 'report-metric' in source
+    assert 'exportReportPdf' in source and 'window.print()' in source
+    assert 'report_snapshot' in (ROOT / 'app.py').read_text()
+    assert '.report-metrics' in styles and '.report-appendix' in styles
+
+
+def test_given_markdown_like_model_output_when_rendered_then_it_is_safely_converted_to_html_without_latex_escapes():
+    source = (ROOT / 'static' / 'stella_research.js').read_text()
+    assert 'const renderModelHtml' in source
+    assert "replace(/\\$?\\\\(?:rightarrow|to)\\$?/g, '→')" in source
+    assert "replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>')" in source
+    assert 'body.innerHTML = renderModelHtml(answer)' in source
+
+
+def test_given_inline_model_sections_and_lists_when_rendered_then_they_remain_separate_html_blocks():
+    source = (ROOT / 'static' / 'stella_research.js').read_text()
+    start = source.index('  const escape =')
+    end = source.index('  const status =')
+    sample = ('**结论**最近一个周期（2026-04）组织吞吐量出现下降，但缺陷率呈明显改善趋势。'
+              '**事实依据（含周期与范围）** * **数据源**：统一交付指标 EAV。'
+              r'* **关键指标对比（2026-03 $\rightarrow$ 2026-04）**： * 吞吐量：34.09 $\rightarrow$ 25.8。'
+              '**建议的下一步核查**1. 核实质量专项治理活动。2. 分析流程瓶颈。')
+    script = '\n'.join([
+        "const fs = require('fs');",
+        f"const source = fs.readFileSync({json.dumps(str(ROOT / 'static' / 'stella_research.js'))}, 'utf8');",
+        f"eval(source.slice({start}, {end}) + '\\nglobalThis.__renderModelHtml = renderModelHtml;');",
+        f"process.stdout.write(globalThis.__renderModelHtml({json.dumps(sample)}));",
+    ])
+    rendered = subprocess.run(['node', '-e', script], check=True, capture_output=True, text=True).stdout
+    assert '<h4>结论</h4><p>最近一个周期' in rendered
+    assert '<h4>事实依据（含周期与范围）</h4><ul>' in rendered
+    assert '<li><strong>数据源</strong>：统一交付指标 EAV。</li>' in rendered
+    assert '2026-03 → 2026-04' in rendered
+    assert '<h4>建议的下一步核查</h4><ul><li>核实质量专项治理活动。</li>' in rendered
+    assert '<li>分析流程瓶颈。</li></ul>' in rendered

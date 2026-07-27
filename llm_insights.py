@@ -7,7 +7,7 @@ from urllib.request import Request, urlopen
 from ai_audit import log_usage, log_workflow
 
 DEFAULT_MODEL = 'qwen3.5:35b'
-SUPPORTED_MODELS = ('qwen3.5:35b', 'gemma4:31b-it-q8_0', 'qwen3:4b')
+SUPPORTED_MODELS = ('qwen3.5:35b', 'gemma4:31b-it-q8_0', 'gemma4:31b-it-q4_K_M', 'qwen3:4b')
 ALGORITHMIC_NOTICE = '已基于受控事实、规则与已检索证据生成结论。'
 _capability_provider = lambda: True
 
@@ -46,6 +46,8 @@ def _chat_messages(prompt, config):
 
 def _max_output_tokens(context, config):
     requested = int(context.get('max_tokens', 320))
+    if context.get('assessment_kind') == 'stella_report':
+        return max(420, min(requested, 560))
     if _is_local_ollama_url(config.get('base_url')) and config.get('model') == 'qwen3:4b':
         # This installed Qwen3 weight is a Thinking variant. Empirical local tests
         # show 800 tokens ends during reasoning; 2048 reaches the final content.
@@ -197,7 +199,83 @@ def model_health():
         result.update({'status': 'registry_unavailable', 'message': str(error)[:240]})
     return result
 
+def _report_evidence_brief(context):
+    """Feed precomputed management facts, never raw EAV lists, to report models."""
+    def number(value):
+        try: return round(float(value), 2)
+        except (TypeError, ValueError): return None
+    def mean(values):
+        values = [value for value in values if value is not None]
+        return round(sum(values) / len(values), 2) if values else None
+    brief = []
+    for fact in (context.get('facts') or []):
+        if not isinstance(fact, dict):
+            continue
+        item = {key: fact.get(key) for key in ('source', 'period', 'scope', 'boundary') if fact.get(key) not in (None, '', {}, [])}
+        if fact.get('periods'):
+            periods = fact.get('periods') or []
+            latest, previous = periods[-1], periods[-2] if len(periods) > 1 else {}
+            item['computed_trend'] = {
+                'latest_period':latest.get('period_label'), 'delivery_count':number(latest.get('delivery_count')),
+                'story_points':number(latest.get('story_points')), 'throughput':number(latest.get('throughput')),
+                'defect_rate':number(latest.get('defect_rate')),
+                'throughput_change':number(latest.get('throughput')) - number(previous.get('throughput')) if number(latest.get('throughput')) is not None and number(previous.get('throughput')) is not None else None,
+                'defect_rate_change':number(latest.get('defect_rate')) - number(previous.get('defect_rate')) if number(latest.get('defect_rate')) is not None and number(previous.get('defect_rate')) is not None else None,
+                'period_count':len(periods),
+            }
+        if fact.get('teams'):
+            teams = fact.get('teams') or []
+            throughput = [number(row.get('throughput')) for row in teams]
+            defects = [number(row.get('defect_rate')) for row in teams]
+            top = max(teams, key=lambda row:number(row.get('throughput')) or float('-inf')) if teams else {}
+            quality_risk = max(teams, key=lambda row:number(row.get('defect_rate')) or float('-inf')) if teams else {}
+            item['computed_comparison'] = {'team_count':len(teams), 'average_throughput':mean(throughput),
+                'average_defect_rate':mean(defects), 'top_throughput_team':top.get('team'),
+                'top_throughput':number(top.get('throughput')), 'highest_defect_team':quality_risk.get('team'),
+                'highest_defect_rate':number(quality_risk.get('defect_rate'))}
+        if fact.get('architects'):
+            rows = fact.get('architects') or []
+            first = rows[0] if rows else {}
+            item['computed_architects'] = {'architect_count':len(rows), 'top_architect':first.get('architect'),
+                'top_score':number(first.get('score')), 'top_rank':number(first.get('rank'))}
+        if fact.get('metrics'):
+            metrics = fact.get('metrics') or {}
+            item['computed_metrics'] = {key:number(metrics.get(key)) for key in sorted(metrics)[:8]}
+        if fact.get('summary'):
+            item['computed_summary'] = {key:number(value) if key not in {'source'} else value for key,value in (fact.get('summary') or {}).items()}
+        if fact.get('endpoints'):
+            rows = fact.get('endpoints') or []
+            item['computed_operations'] = {'endpoint_count':len(rows), 'ticket_count':sum(number(row.get('ticket_count')) or 0 for row in rows),
+                'overdue_count':sum(number(row.get('overdue_count')) or 0 for row in rows)}
+        if fact.get('candidates'):
+            item['candidate_count'] = len(fact.get('candidates') or [])
+        brief.append(item)
+    knowledge = [str(item.get('title') or '')[:80] for item in (context.get('knowledge_context') or [])[:2] if isinstance(item, dict) and item.get('title')]
+    return {'scope':context.get('scope') or {}, 'report_template':context.get('report_template') or '',
+            'report_sections':context.get('report_sections') or [], 'precomputed_management_facts':brief, 'knowledge_titles':knowledge,
+            'data_boundary':context.get('data_boundary') or ''}
+
+
 def _prompt(context):
+    if context.get('assessment_kind') == 'stella_report':
+        template = str(context.get('report_template') or '治理报告')
+        sections = context.get('report_sections') or []
+        return ("你是星图 Stella 的 PMO 治理报告助手。只能使用下方 JSON 中的 facts、knowledge_context 与 data_boundary；"
+                "不得根据常识补充事实、杜撰根因、执行 SQL、把过程观察解释为个人绩效或正式 CMMI 认证。"
+                "每个结论必须区分事实、治理信号、待验证假设；不同来源若周期不一致，必须明确说明不可作因果推断。"
+                "给出的 precomputed_management_facts 已由受控 API 计算完成，不得要求或自行重算原始数据。"
+                "按指定章节顺序写一份可直接进入管理例会的正式中文报告。每个章节单独一行，以“章节名：正文”格式输出；"
+                "正文使用正式 PMO 书面表达，先陈述事实，再给出治理信号和待验证假设，至少包含事实范围或来源；"
+                "最后必须包含“数据边界”。不要输出思维过程、提示词、SQL、模型身份或任何内部实现。"
+                "报告类型：" + template + "。指定章节：" + "；".join(str(item) for item in sections)
+                + "\n受控报告上下文 JSON：" + json.dumps(_report_evidence_brief(context), ensure_ascii=False, sort_keys=True))
+    if context.get('assessment_kind') == 'retrospective_summary':
+        return ("你是 PMO 组织复盘顾问。只能依据下面 JSON 中已经入库的复盘纪要和治理事项状态写阶段材料；"
+                "不得把候选事项当成已确认事实，不得归责个人，也不得编造根因或完成情况。"
+                "严格输出六个小节：阶段概览；共性主题与待验证根因；治理事项闭环；团队、项目集与运维观察；管理层行动建议；数据边界。"
+                "必须区分已关闭、风险已接受、不成立与仍开放事项；每个判断应说明对应范围或数量。"
+                "总字数不超过 650 个汉字，不要输出思维过程、提示词、SQL 或模型身份。"
+                + "\n复盘汇总 JSON：" + json.dumps(context, ensure_ascii=False, sort_keys=True))
     if context.get('assessment_kind') == 'chart_insight':
         return ("你是严谨的企业数据分析助手。只能使用下方 JSON 中的当前图表标题、分类轴、序列与指标；"
                 "不得将交付吞吐量、缺陷率或其他不在图中的指标套入结论，不得编造根因。"
@@ -250,14 +328,15 @@ def _prompt(context):
 
 def _audit_feature(context):
     return {'meeting_cmmi':'cmmi_pa_screening', 'knowledge_ingestion':'knowledge_ingestion',
-            'knowledge_relationship_rebuild':'knowledge_relationship_rebuild', 'stella_research':'stella_research'}.get(str(context.get('assessment_kind') or ''), 'chart_insight')
+            'knowledge_relationship_rebuild':'knowledge_relationship_rebuild', 'stella_research':'stella_research',
+            'retrospective_summary':'pmo_retrospective_summary', 'stella_report':'stella_report_generation'}.get(str(context.get('assessment_kind') or ''), 'chart_insight')
 
 def analyze(context):
     config=_config(); key=config['api_key']; base=config['base_url']; model=config['model']
     request_id='llm_'+uuid.uuid4().hex
     prompt=_prompt(context)
     started=time.time()
-    if not _capability_enabled():
+    if context.get('execution_mode') == 'algorithm' or not _capability_enabled():
         fallback = _fallback(context, disabled=True)
         log_usage(_audit_feature(context),'algorithmic','',prompt,fallback['text'],0,'fallback',request_id=request_id)
         log_workflow(context,'fallback',0,'algorithmic')
@@ -282,7 +361,7 @@ def analyze_stream(context):
     """Yield public SSE events while retaining one fixed model protocol and audit path."""
     config=_config(); key=config['api_key']; base=config['base_url']; model=config['model']
     request_id='llm_'+uuid.uuid4().hex; prompt=_prompt(context); started=time.time(); parts=[]
-    if not _capability_enabled():
+    if context.get('execution_mode') == 'algorithm' or not _capability_enabled():
         fallback = _fallback(context, disabled=True)
         log_usage(_audit_feature(context),'algorithmic','',prompt,fallback['text'],0,'fallback',request_id=request_id)
         log_workflow(context,'fallback',0,'algorithmic')
@@ -324,10 +403,37 @@ def analyze_stream(context):
 
 def _fallback(c, disabled=False):
     policy_notice = ALGORITHMIC_NOTICE if disabled else '模型不可用，当前为受控事实提示。'
+    if c.get('assessment_kind') == 'retrospective_summary':
+        retrospectives = c.get('retrospectives') or []
+        actions = c.get('governance_actions') or []
+        status_counts = {}
+        for item in actions:
+            status = str(item.get('governance_status') or 'triage')
+            status_counts[status] = status_counts.get(status, 0) + 1
+        scope_counts = {}
+        for item in retrospectives:
+            metadata = item.get('metadata') or {}
+            scope = str(metadata.get('scope') or '未标注范围')
+            scope_counts[scope] = scope_counts.get(scope, 0) + 1
+        closed = status_counts.get('closed', 0)
+        accepted = status_counts.get('risk_accepted', 0)
+        rejected = status_counts.get('rejected', 0)
+        open_count = max(0, len(actions) - closed - accepted - rejected)
+        scope_text = '、'.join(f'{key} {value} 份' for key, value in sorted(scope_counts.items())) or '尚无已入库复盘纪要'
+        return {'mode':'fallback', 'text':(
+            f"阶段概览：当前范围已纳入 {len(retrospectives)} 份复盘纪要（{scope_text}）。\n"
+            f"共性主题与待验证根因：纪要已纳入知识库供检索；在未进行原始证据逐条核验前，不能将其中观察直接认定为根因。\n"
+            f"治理事项闭环：共纳入 {len(actions)} 项，其中已关闭 {closed} 项、风险已接受 {accepted} 项、不成立 {rejected} 项，仍开放 {open_count} 项。\n"
+            "团队、项目集与运维观察：应按所选组织范围对比重复出现的风险信号、依赖阻塞和关闭证据，避免把单一团队事件泛化为组织结论。\n"
+            "管理层行动建议：优先推动开放事项完成责任确认、处理、验证和关闭；对跨团队重复主题建立行动负责人、截止日期与复核证据。\n"
+            "数据边界：材料仅基于已上传复盘纪要及当前治理状态，不替代项目原始记录、正式审计或根因分析。"
+        ), 'warning':policy_notice}
     if c.get('assessment_kind') == 'chart_insight':
         return {'mode':'fallback', 'text':_chart_rule_analysis(c), 'warning':policy_notice}
     if c.get('assessment_kind') == 'stella_research':
         return {'mode':'fallback', 'text':_stella_rule_analysis(c, policy_notice), 'warning':policy_notice}
+    if c.get('assessment_kind') == 'stella_report':
+        return {'mode':'fallback', 'text':_stella_report_rule_analysis(c, policy_notice), 'warning':policy_notice}
     if c.get('meeting_count') is not None:
         name=c.get('entity_name') or c.get('title','当前会议图表')
         return {'mode':'fallback','text':f"证据摘要：{name} 在 {c.get('period','当前范围')} 已纳入 {c.get('meeting_count')} 条会议治理记录与 {c.get('meeting_hours')} 小时沟通投入。该信息仅用于识别过程证据覆盖、行动项闭环和风险升级的验证重点，不构成 CMMI 等级、成熟度或过程域能力评分。建议优先抽样核查行动项关闭证据、会议类型配置与跨团队风险升级记录。",'warning':policy_notice if disabled else '未配置 LLM_API_KEY，当前为规则解读。'}
@@ -463,4 +569,44 @@ def _stella_rule_analysis(context, notice):
         candidates = risks.get('candidates') or []
         lines.append(f"治理信号：当前规则识别 {len(candidates)} 项候选事项，候选事项需由责任人确认后进入治理状态。")
     lines.append("下一步核查：核验完成状态、故事点口径、团队归属与时间周期是否一致；以上是组织观察，不构成个人绩效或正式 CMMI 定级。")
+    return '\n'.join(lines)
+
+
+def _stella_report_rule_analysis(context, notice):
+    """A reproducible report from the same bounded facts used by model mode."""
+    scope = context.get('scope') or {}
+    facts = context.get('facts') or []
+    sections = context.get('report_sections') or []
+    period = scope.get('period_label') or '当前可用周期'
+    delivery = next((item for item in facts if item.get('source') == '统一交付指标 EAV' and item.get('periods')), None)
+    comparison = next((item for item in facts if item.get('teams') is not None), None)
+    meetings = next((item for item in facts if item.get('source') == '会议治理 EAV'), None)
+    deliverables = next((item for item in facts if item.get('source') == '产出物证据台账'), None)
+    risks = next((item for item in facts if item.get('source') == '风险与行动透明规则'), None)
+    lines = [f"报告范围：本报告覆盖 {period}，评价对象为 {scope.get('team') or scope.get('project') or scope.get('architect') or '组织'}；编制依据为当前任务已接入的受控事实。"]
+    for section in sections:
+        if section == '执行摘要':
+            lines.append(f"执行摘要：本报告采用规则化正式编制，纳入 {'、'.join(context.get('route_trace') or []) or '受控数据源'}。{notice} 当前结论用于管理复核与治理行动编排。")
+        elif section in {'交付与质量', '年度交付质量与趋势'}:
+            if delivery:
+                latest = delivery['periods'][-1]
+                lines.append(f"{section}：{latest.get('period_label')} 完成交付 {latest.get('delivery_count') or 0} 项、完成故事点 {latest.get('story_points') or 0}、吞吐量 {_stella_number(latest.get('throughput'))}、缺陷率 {_stella_number(latest.get('defect_rate'))}。")
+            else: lines.append(f"{section}：当前范围没有可用交付趋势记录，需补齐 Jira 完成状态、Resolved 与 Story Point。")
+        elif section in {'项目状态与关键风险', '风险、行动和复盘闭环'}:
+            count = len((risks or {}).get('candidates') or [])
+            lines.append(f"{section}：规则识别 {count} 项治理候选；候选项须由责任人确认后，才能进入正式风险或行动闭环。")
+        elif section in {'沟通、产出物与过程观察', '协作与过程治理'}:
+            metric_count = len((meetings or {}).get('metrics') or {})
+            artifact_count = ((deliverables or {}).get('summary') or {}).get('artifact_count')
+            lines.append(f"{section}：会议治理已返回 {metric_count} 项量化观察；组织级产出物当前基线为 {artifact_count if artifact_count is not None else '未提供'} 项。会议与产出物仅为过程证据，不构成 CMMI 定级。")
+        elif section in {'运行与发布影响', '组织能力与 SA/团队观察'}:
+            team_count = len((comparison or {}).get('teams') or [])
+            lines.append(f"{section}：当前周期可横向比较 {team_count} 个团队。需要将运行、发布、人员与交付事实对齐后，再判断是否存在跨域影响。")
+        elif section in {'下月治理行动', '下一年度治理重点'}:
+            lines.append(f"{section}：建议先核验异常指标对应的原始事项、责任人和截止时间；对跨团队重复信号建立可追溯行动、验证证据与复盘日期。")
+        elif section == 'AI 治理与 Token 产出观察':
+            lines.append("AI 治理与 Token 产出观察：本次任务的模型调用与 Token 消耗写入管理后台；算法模式不产生推理 Token。应将 Token 与确认后的治理产出、响应时效共同观察。")
+        elif section != '数据边界':
+            lines.append(f"{section}：当前受控事实已纳入报告，需结合来源记录完成管理层复核。")
+    lines.append("数据边界：结论仅来自当前任务的受控事实适配器与已检索知识；周期、口径或来源不同的数据不可直接推导因果，不替代审计、根因分析或个人评价。")
     return '\n'.join(lines)

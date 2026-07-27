@@ -22,6 +22,15 @@ from stella_research import collect_facts as stella_collect_facts, options as st
 
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 15 * 1024 * 1024
+
+@app.after_request
+def refresh_retrospective_frontend(response):
+    """Keep the wizard script fresh while the local Flask service is iterated."""
+    if request.path == '/static/retrospectives.js':
+        response.cache_control.no_cache = True
+        response.cache_control.must_revalidate = True
+    return response
+
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql:///jira_delivery_metrics?host=/tmp&port=5432")
 PSQL = os.getenv("PSQL_BIN", "/opt/homebrew/bin/psql")
 GRAINS = {"month": "月度", "week": "周度", "quarter": "季度", "year": "年度", "sprint": "Sprint"}
@@ -129,9 +138,9 @@ GOVERNANCE_STATUS = {
 }
 GOVERNANCE_TRANSITIONS = {
     'assign': ('assigned', {'triage','assigned','accepted','in_progress','pending_validation'}),
-    'accept': ('accepted', {'assigned'}), 'start': ('in_progress', {'accepted'}),
-    'submit_validation': ('pending_validation', {'accepted','in_progress'}),
-    'close': ('closed', {'pending_validation'}), 'accept_risk': ('risk_accepted', {'accepted','in_progress','pending_validation'}),
+    'accept': ('accepted', {'triage','assigned'}), 'start': ('in_progress', {'triage','assigned','accepted'}),
+    'submit_validation': ('pending_validation', {'triage','assigned','accepted','in_progress'}),
+    'close': ('closed', {'triage','assigned','accepted','in_progress','pending_validation'}), 'accept_risk': ('risk_accepted', {'triage','assigned','accepted','in_progress','pending_validation'}),
     'reject': ('rejected', {'triage','assigned','accepted','pending_validation'}),
     'reopen': ('triage', {'closed','risk_accepted','rejected'}),
 }
@@ -628,6 +637,139 @@ def pmo_command():
 def risk_actions():
     return render_template('risk_actions.html')
 
+@app.get('/retrospectives')
+def retrospectives():
+    return render_template('retrospectives.html')
+
+@app.post('/api/retrospectives/ingest')
+def ingest_retrospective():
+    file = request.files.get('file')
+    if not file: return jsonify({'error':'请选择复盘会议纪要文件。'}), 400
+    try:
+        title, raw = knowledge_content_from_file(file)
+        team, project, scope = (request.form.get('team') or '').strip(), (request.form.get('project') or '').strip(), (request.form.get('scope') or 'delivery').strip()
+        if scope not in {'delivery','project','operations'}:
+            raise ValueError('复盘范围仅支持交付团队、项目集或运维团队。')
+        period = (request.form.get('period') or '').strip()
+        if period and not re.fullmatch(r'\d{4}-\d{2}', period):
+            raise ValueError('复盘月份需使用 YYYY-MM 格式。')
+        content, ai_mode = structure_knowledge(title, raw, 'PMO 复盘会议纪要')
+        document = make_document('pmo_retrospective', f"复盘 · {title}", content, {'category':'PMO 复盘纪要','team':team,'project':project,'scope':scope,'period':period,'ai_structure_mode':ai_mode}, title)
+        save_knowledge_documents([document])
+        return jsonify({'knowledge_id':document['knowledge_id'], 'ai_mode':ai_mode, 'message':'纪要已结构化解析并加入组织复盘知识库。'})
+    except ValueError as error:
+        return jsonify({'error':str(error)}), 400
+    except Exception as error:
+        app.logger.exception('retrospective ingestion failed')
+        return jsonify({'error':f'复盘纪要处理失败：{str(error)[:160]}'}), 500
+
+@app.get('/api/retrospectives')
+def retrospective_data():
+    filters = retrospective_filters(request.args)
+    items = retrospective_documents(filters, include_content=False)
+    actions = retrospective_actions(filters, open_only=True)
+    return jsonify({'retrospectives':items, 'open_actions':actions, 'filters':retrospective_filter_options(),
+                    'available_periods':governance_available_periods(), 'selected_range':{'start':filters['start'],'end':filters['end']},
+                    'assignees':governance_assignees(), 'statuses':GOVERNANCE_STATUS})
+
+@app.post('/api/retrospectives/summary')
+def retrospective_summary():
+    try:
+        payload=request.get_json(silent=True) or {}
+        filters = retrospective_filters(payload)
+        rows = retrospective_documents(filters, include_content=True)
+        risks = retrospective_actions(filters, open_only=False)
+        selected_action_ids = payload.get('action_ids') if isinstance(payload.get('action_ids'), list) else []
+        selected_action_ids = {str(item).strip() for item in selected_action_ids[:80] if str(item).strip()}
+        if selected_action_ids:
+            risks = [item for item in risks if item.get('item_id') in selected_action_ids]
+        scope_label = {'organization':'组织级', 'delivery':'交付团队', 'project':'项目集', 'operations':'运维团队'}.get(filters['scope'], '组织级')
+        context={'assessment_kind':'retrospective_summary', 'title':f'{scope_label} 阶段复盘组织汇总',
+                 'subject':f'{scope_label} 阶段复盘组织汇总', 'scope':filters, 'retrospectives':rows,
+                 'governance_actions':risks, 'max_tokens':650,
+                 'data_boundary':'仅基于当前筛选范围内已入库的 PMO 复盘纪要与风险行动状态，输出阶段性组织汇总。'}
+        result=analyze(context)
+        analysis = result.get('text','')
+        used_model = result.get('mode') == 'llm'
+        analysis_mode = 'model' if used_model else 'algorithm'
+        analysis_label = f"所选模型解析 · {model_settings().get('model','当前模型')}" if used_model else '算法与受控事实解析'
+        saved_id = ''
+        persistence_warning = ''
+        if payload.get('persist', True):
+            try:
+                source_ref = 'retro-summary:' + ':'.join(filters.get(key) or 'all' for key in ('scope','team','project','start','end'))
+                document = make_document('pmo_retrospective_summary', f"{scope_label} 阶段复盘汇总", analysis, {
+                    'category':'PMO 阶段复盘材料', 'scope':filters['scope'], 'team':filters['team'], 'project':filters['project'],
+                    'start':filters['start'], 'end':filters['end'], 'retrospective_count':len(rows), 'governance_action_count':len(risks),
+                    'selected_action_ids':sorted(selected_action_ids), 'analysis_mode':analysis_mode}, source_ref, stable=True)
+                save_knowledge_documents([document])
+                saved_id = document['knowledge_id']
+            except Exception as error:
+                app.logger.exception('retrospective summary persistence failed')
+                persistence_warning = f'结论已生成，但未能写入知识库：{str(error)[:120]}'
+        return jsonify({'status':'completed','analysis':analysis, 'analysis_mode':analysis_mode,
+                        'analysis_label':analysis_label, 'model':model_settings().get('model',''),
+                        'request_id':result.get('request_id',''), 'warning':result.get('warning',''),
+                        'persistence_warning':persistence_warning, 'knowledge_id':saved_id,
+                        'source_counts':{'retrospectives':len(rows), 'governance_actions':len(risks)}})
+    except Exception as error:
+        app.logger.exception('retrospective summary failed')
+        return jsonify({'error':f'复盘结论生成失败：{str(error)[:160]}', 'analysis_mode':'error'}), 500
+
+def retrospective_filters(source):
+    """Normalize the PMO-owned retrospective filters before they reach SQL."""
+    source = source or {}
+    scope = str(source.get('scope') or 'organization').strip()
+    if scope not in {'organization','delivery','project','operations'}:
+        scope = 'organization'
+    periods = set(governance_available_periods())
+    start, end = str(source.get('start') or '').strip(), str(source.get('end') or '').strip()
+    start = start if start in periods else ''
+    end = end if end in periods else ''
+    if start and end and start > end:
+        start, end = end, start
+    return {'scope':scope, 'team':str(source.get('team') or '').strip()[:240],
+            'project':str(source.get('project') or '').strip()[:240],
+            'assignee':str(source.get('assignee') or '').strip()[:240],
+            'status':str(source.get('status') or '').strip()[:80], 'start':start, 'end':end}
+
+def retrospective_documents(filters, include_content=False):
+    columns = 'knowledge_id,title,metadata,updated_at' + (',content' if include_content else '')
+    clauses = ["source_type='pmo_retrospective'"]
+    if filters['scope'] != 'organization': clauses.append(f"metadata->>'scope'={sql_lit(filters['scope'])}")
+    if filters['team']: clauses.append(f"metadata->>'team'={sql_lit(filters['team'])}")
+    if filters['project']: clauses.append(f"metadata->>'project'={sql_lit(filters['project'])}")
+    period_expression = "coalesce(nullif(metadata->>'period',''), to_char(updated_at,'YYYY-MM'))"
+    if filters['start']: clauses.append(f"{period_expression} >= {sql_lit(filters['start'])}")
+    if filters['end']: clauses.append(f"{period_expression} <= {sql_lit(filters['end'])}")
+    rows = query(f"SELECT {columns} FROM knowledge_documents WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC LIMIT 160")
+    items = []
+    for row in rows:
+        try: metadata = json.loads(row.get('metadata') or '{}')
+        except (TypeError, ValueError): metadata = {}
+        items.append({**row, 'metadata':metadata})
+    return items
+
+def retrospective_actions(filters, open_only=False):
+    # Refresh source candidates first so the retrospective uses the same governed queue as the PMO center.
+    actions = governance_action_items(pmo_signal_data()['candidates'])
+    terminal = {'closed','risk_accepted','rejected'}
+    filtered = []
+    for item in actions:
+        updated_month = str(item.get('updated_at') or '')[:7]
+        if open_only and item.get('governance_status') in terminal: continue
+        if filters['team'] and item.get('delivery_team') != filters['team']: continue
+        if filters['project'] and item.get('project') != filters['project']: continue
+        if filters['assignee'] and item.get('assignee_name') != filters['assignee']: continue
+        if filters['status'] and item.get('governance_status') != filters['status']: continue
+        if filters['start'] and updated_month and updated_month < filters['start']: continue
+        if filters['end'] and updated_month and updated_month > filters['end']: continue
+        filtered.append(item)
+    return filtered
+
+def retrospective_filter_options():
+    return organization_dimension_options()
+
 @app.get("/delivery-efficiency")
 def dashboard():
     return render_template("dashboard.html")
@@ -725,6 +867,8 @@ def governance_action_items(candidates):
         CASE item.severity WHEN 'risk' THEN 0 ELSE 1 END,item.updated_at DESC""")
     for row in rows:
         row['status_label'] = GOVERNANCE_STATUS.get(row['governance_status'], row['governance_status'])
+        row['href'] = {'研发效能':'/delivery-efficiency', '会议治理':'/meetings', '运维工单':'/ops-tickets',
+                       'DevOps 工单':'/devops-tickets', '发布治理':'/cab-releases'}.get(row['source'], '/pmo-command')
     return rows
 
 def governance_assignees():
@@ -884,8 +1028,11 @@ def pmo_signal_data():
 def pmo_command_data():
     start, end, available_periods = governance_time_window()
     signals = pmo_signal_data()
-    project_filter = request.args.get('project','').strip()
-    projects = [project for project in signals['projects'] if not project_filter or project.get('name') == project_filter]
+    project_filter = request.args.get('project','').strip(); team_filter = request.args.get('team','').strip()
+    relations = organization_dimension_options()['team_project_pairs']
+    allowed_projects = {item['project'] for item in relations if not team_filter or item['team'] == team_filter}
+    projects = [project for project in signals['projects'] if (not project_filter or project.get('name') == project_filter)
+                and (not team_filter or project.get('name') in allowed_projects)]
     items = governance_action_items(signals['candidates'])
     filters = governance_filters(items)
     items = filter_governance_items(items)
@@ -903,12 +1050,19 @@ def risk_action_data():
                     'assignees':governance_assignees(), 'statuses':GOVERNANCE_STATUS, 'notice':signals['notice']})
 
 def governance_filters(items):
-    jira_dimensions = query("""SELECT DISTINCT coalesce(nullif(project,''),'未分配项目集') AS project,
-      coalesce(nullif(delivery_team,''),'未分配交付团队') AS team FROM jira_issues ORDER BY 1,2""")
-    return {'projects': sorted({row['project'] for row in jira_dimensions if row.get('project')}),
-            'teams': sorted({row['team'] for row in jira_dimensions if row.get('team')}),
+    dimensions = organization_dimension_options()
+    return {**dimensions,
             'assignees': sorted({item['assignee_name'] for item in items if item.get('assignee_name')}),
             'statuses': [{'value':key,'label':label} for key,label in GOVERNANCE_STATUS.items()]}
+
+def organization_dimension_options():
+    """One authoritative project-to-delivery-team relationship for all filter UIs."""
+    pairs = query("""SELECT DISTINCT coalesce(nullif(project,''),'未分配项目集') AS project,
+      coalesce(nullif(delivery_team,''),'未分配交付团队') AS team
+      FROM jira_issues ORDER BY project,team""")
+    return {'projects':sorted({row['project'] for row in pairs if row.get('project')}),
+            'teams':sorted({row['team'] for row in pairs if row.get('team')}),
+            'team_project_pairs':[{'project':row['project'], 'team':row['team']} for row in pairs if row.get('project') and row.get('team')]}
 
 def filter_governance_items(items):
     project = request.args.get('project','').strip(); team = request.args.get('team','').strip()
@@ -923,24 +1077,44 @@ def transition_governance_action(item_id):
     payload = request.get_json(silent=True) or {}; action = str(payload.get('action') or '')
     if action not in GOVERNANCE_TRANSITIONS:
         return jsonify({'error':'不支持的治理动作。'}), 400
-    rows = query(f"SELECT governance_status FROM governance_action_items WHERE item_id={sql_lit(item_id)}")
+    rows = query(f"SELECT governance_status,assignee_employee_id FROM governance_action_items WHERE item_id={sql_lit(item_id)}")
     if not rows: return jsonify({'error':'治理事项不存在。'}), 404
     current = rows[0]['governance_status']; target, allowed = GOVERNANCE_TRANSITIONS[action]
     if current not in allowed:
         return jsonify({'error':f'当前“{GOVERNANCE_STATUS.get(current,current)}”状态不能执行该动作。'}), 409
     assignee_id = str(payload.get('assignee_employee_id') or '').strip()
-    if action == 'assign':
-        person = query(f"SELECT employee_id FROM workforce_people WHERE employee_id={sql_lit(assignee_id)}")
-        if not person: return jsonify({'error':'请选择账户列表中的责任人。'}), 400
+    operator_id = str(payload.get('operator_employee_id') or '').strip()
+    def person(employee_id):
+        return query(f"SELECT employee_id,display_name FROM workforce_people WHERE employee_id={sql_lit(employee_id)}") if employee_id else []
+    assignee = person(assignee_id)
+    operator = person(operator_id)
+    if assignee_id and not assignee: return jsonify({'error':'请选择账户列表中的责任人。'}), 400
+    if operator_id and not operator: return jsonify({'error':'请选择账户列表中的操作人。'}), 400
+    if action == 'assign' and not assignee: return jsonify({'error':'请选择账户列表中的责任人。'}), 400
+    if action != 'assign' and not rows[0].get('assignee_employee_id') and not (assignee or operator):
+        return jsonify({'error':'未派发事项请先填写本次操作人；系统会将其作为默认责任人。'}), 400
     note = str(payload.get('note') or '').strip()[:1200]
+    if action in {'close','accept_risk','reject'} and len(note) < 6:
+        return jsonify({'error':'请填写不少于 6 个字的验证依据或决策说明，再完成终态处理。'}), 400
     updates = [f"governance_status={sql_lit(target)}", 'updated_at=now()']
     if action == 'assign': updates += [f"assignee_employee_id={sql_lit(assignee_id)}", 'assigned_at=now()']
+    elif not rows[0].get('assignee_employee_id') and (assignee or operator):
+        default_assignee = assignee[0]['employee_id'] if assignee else operator[0]['employee_id']
+        updates += [f"assignee_employee_id={sql_lit(default_assignee)}", 'assigned_at=now()']
     if action == 'accept': updates.append('accepted_at=now()')
     if action in {'close','accept_risk','reject'}: updates += ['closed_at=now()', f"decision_note={sql_lit(note) if note else 'NULL'}"]
     query(f"""BEGIN; UPDATE governance_action_items SET {','.join(updates)} WHERE item_id={sql_lit(item_id)};
-      INSERT INTO governance_action_history (item_id,action_code,from_status,to_status,note)
-      VALUES ({sql_lit(item_id)},{sql_lit(action)},{sql_lit(current)},{sql_lit(target)},{sql_lit(note) if note else 'NULL'}); COMMIT;""")
+      INSERT INTO governance_action_history (item_id,action_code,from_status,to_status,actor_name,note)
+      VALUES ({sql_lit(item_id)},{sql_lit(action)},{sql_lit(current)},{sql_lit(target)},{sql_lit(operator[0]['display_name'] if operator else 'PMO 界面操作')},{sql_lit(note) if note else 'NULL'}); COMMIT;""")
     return jsonify({'item_id':item_id, 'status':target, 'status_label':GOVERNANCE_STATUS[target], 'message':'治理事项已更新。'})
+
+@app.get('/api/risk-actions/<item_id>/history')
+def governance_action_history(item_id):
+    item = query(f"SELECT item_id,title,governance_status,decision_note,updated_at FROM governance_action_items WHERE item_id={sql_lit(item_id)}")
+    if not item: return jsonify({'error':'治理事项不存在。'}), 404
+    history = query(f"""SELECT action_code,from_status,to_status,actor_name,note,created_at
+      FROM governance_action_history WHERE item_id={sql_lit(item_id)} ORDER BY created_at DESC LIMIT 40""")
+    return jsonify({'item':item[0], 'history':history, 'statuses':GOVERNANCE_STATUS})
 
 @app.get('/api/cab-releases')
 def cab_release_data():
@@ -1570,7 +1744,8 @@ def admin_cmmi_target():
 def options():
     dimensions = {key: query(f"SELECT DISTINCT dimension_value AS value FROM metric_eav WHERE dimension_type = {sql_lit(key)} ORDER BY 1") for key in DIMENSIONS}
     statuses = query("SELECT jsonb_array_elements_text(setting_value) AS value FROM metric_settings WHERE setting_key = 'completed_statuses'")
-    return jsonify({"grains": [{"value": k, "label": v} for k, v in GRAINS.items()], "dimensions": [{"value": k, "label": v} for k, v in DIMENSIONS.items()], "members": dimensions, "completed_statuses": [row["value"] for row in statuses]})
+    return jsonify({"grains": [{"value": k, "label": v} for k, v in GRAINS.items()], "dimensions": [{"value": k, "label": v} for k, v in DIMENSIONS.items()], "members": dimensions,
+                    "organization_relations":organization_dimension_options(), "completed_statuses": [row["value"] for row in statuses]})
 
 @app.get("/api/metrics")
 def metrics():
@@ -1792,6 +1967,20 @@ def stella_research_options():
 STELLA_MEMORY_LOCK = threading.Lock()
 STELLA_MEMORY_READY = False
 STELLA_CONVERSATION_ID_RE = re.compile(r'^[a-zA-Z0-9_-]{16,80}$')
+STELLA_REPORT_TYPES = {
+    'monthly_project_report': {
+        'title':'本月项目月报',
+        'question':'请基于当前受控数据生成本月项目月报，聚焦交付、质量、风险、协作、产出物和下月治理行动。',
+        'topics':['delivery','quality','comparison','meeting_cmmi','deliverables','risk_actions','ops','devops','release'],
+        'sections':['执行摘要','交付与质量','项目状态与关键风险','沟通、产出物与过程观察','运行与发布影响','下月治理行动','数据边界'],
+    },
+    'annual_project_management_report': {
+        'title':'项目管理年报',
+        'question':'请基于当前受控数据生成项目管理年报，聚焦年度交付质量、项目组合、风险闭环、过程治理、组织能力和下一年度重点。',
+        'topics':['delivery','quality','comparison','sa_ranking','meeting_cmmi','deliverables','risk_actions','ops','devops','release','people'],
+        'sections':['执行摘要','年度交付质量与趋势','风险、行动和复盘闭环','协作与过程治理','组织能力与 SA/团队观察','AI 治理与 Token 产出观察','下一年度治理重点','数据边界'],
+    },
+}
 
 def ensure_stella_memory_storage():
     """Apply the small additive migration for persisted Stella conversations."""
@@ -1814,6 +2003,14 @@ def ensure_stella_memory_storage():
           metadata jsonb NOT NULL DEFAULT '{}'::jsonb, created_at timestamptz NOT NULL DEFAULT now())""")
         query("""CREATE INDEX IF NOT EXISTS stella_research_messages_conversation_idx
           ON stella_research_messages (conversation_id, id)""")
+        query("""CREATE TABLE IF NOT EXISTS stella_report_tasks (
+          task_id text PRIMARY KEY, client_id text NOT NULL, report_type text NOT NULL, title text NOT NULL,
+          execution_mode text NOT NULL CHECK (execution_mode IN ('algorithm','llm')), status text NOT NULL,
+          phase text NOT NULL DEFAULT 'queued', progress integer NOT NULL DEFAULT 0, scope jsonb NOT NULL DEFAULT '{}'::jsonb,
+          report_content text, source_summary jsonb NOT NULL DEFAULT '{}'::jsonb, request_id text,
+          error_message text, created_at timestamptz NOT NULL DEFAULT now(), completed_at timestamptz)""")
+        query("""CREATE INDEX IF NOT EXISTS stella_report_tasks_client_idx
+          ON stella_report_tasks (client_id, created_at DESC)""")
         STELLA_MEMORY_READY = True
 
 def stella_client_id(payload):
@@ -1905,6 +2102,9 @@ def stella_research_request(payload):
         raise ValueError('请输入需要研究的问题。')
     if len(question) > 1200:
         raise ValueError('问题最多 1200 个字符。')
+    execution_mode = str(payload.get('execution_mode') or 'llm').strip()
+    if execution_mode not in {'algorithm', 'llm'}:
+        raise ValueError('执行方式仅支持算法归纳或模型增强。')
     scope, _ = stella_safe_scope(query, sql_lit, payload.get('scope'))
     requested_topics = payload.get('topics') if isinstance(payload.get('topics'), list) else []
     routes, trace, facts = stella_collect_facts(query, sql_lit, question, scope, requested_topics, pmo_signal_data, stella_encyclopedia_entries)
@@ -1921,10 +2121,129 @@ def stella_research_request(payload):
     context = {
         'assessment_kind':'stella_research', 'title':'星图智研', 'entity_name':scope.get('team') or scope.get('project') or scope.get('architect') or '组织范围',
         'question':question, 'scope':scope, 'intent_routes':routes, 'route_trace':trace, 'facts':facts,
-        'knowledge_context':knowledge, 'conversation_history':bounded_history, 'max_tokens':520,
+        'knowledge_context':knowledge, 'conversation_history':bounded_history, 'max_tokens':520, 'execution_mode':execution_mode,
         'data_boundary':'全部结论仅基于受控事实适配器和检索知识。不同数据源可能使用各自最新可用周期；系统不执行模型生成的 SQL，也不把过程观察作为个人绩效或正式 CMMI 定级。',
     }
     return context
+
+def stella_report_request(payload):
+    report_type = str(payload.get('report_type') or '').strip()
+    template = STELLA_REPORT_TYPES.get(report_type)
+    if not template:
+        raise ValueError('请选择受支持的报告任务。')
+    execution_mode = str(payload.get('execution_mode') or 'algorithm').strip()
+    if execution_mode not in {'algorithm', 'llm'}:
+        raise ValueError('执行方式仅支持算法归纳或模型增强。')
+    scope_payload = payload.get('scope') if isinstance(payload.get('scope'), dict) else {}
+    if report_type == 'annual_project_management_report':
+        scope_payload = {**scope_payload, 'grain':'year'}
+    base = stella_research_request({'question':template['question'], 'scope':scope_payload, 'topics':template['topics'], 'history':[]})
+    return {**base, 'assessment_kind':'stella_report', 'title':'星图任务 · ' + template['title'],
+            'entity_name':base['scope'].get('team') or base['scope'].get('project') or '组织范围',
+            'report_type':report_type, 'report_template':template['title'], 'report_sections':template['sections'],
+            'execution_mode':execution_mode, 'max_tokens':1600,
+            'data_boundary':base['data_boundary']}
+
+def stella_report_task_payload(row):
+    def parsed(value, default):
+        try: return json.loads(value) if isinstance(value, str) else (value or default)
+        except (TypeError, ValueError): return default
+    return {**row, 'scope':parsed(row.get('scope'), {}), 'source_summary':parsed(row.get('source_summary'), {}),
+            'progress':int(row.get('progress') or 0)}
+
+def stella_report_snapshot(context):
+    """Persist a small display/export snapshot, separate from raw EAV evidence."""
+    snapshot = {'period':(context.get('scope') or {}).get('period_label') or '', 'metrics':{}}
+    for fact in context.get('facts') or []:
+        if not isinstance(fact, dict): continue
+        source = str(fact.get('source') or '')
+        if source == '统一交付指标 EAV' and fact.get('periods'):
+            latest = (fact.get('periods') or [])[-1]
+            snapshot['metrics'].update({'吞吐量':latest.get('throughput'), '缺陷率':latest.get('defect_rate'),
+                '完成事项':latest.get('delivery_count'), '完成故事点':latest.get('story_points')})
+        elif fact.get('teams') is not None:
+            snapshot['metrics']['可比较团队'] = len(fact.get('teams') or [])
+        elif source == '会议治理 EAV':
+            metrics = fact.get('metrics') or {}
+            snapshot['metrics']['会议数量'] = metrics.get('meeting_count')
+            snapshot['metrics']['行动项'] = metrics.get('action_item_count')
+        elif source == '产出物证据台账':
+            snapshot['metrics']['产出物'] = (fact.get('summary') or {}).get('artifact_count')
+    return snapshot
+
+def stella_run_report_task(task_id, context):
+    try:
+        query(f"UPDATE stella_report_tasks SET status='running',phase='fact_collection',progress=22 WHERE task_id={sql_lit(task_id)}")
+        query(f"UPDATE stella_report_tasks SET phase='evidence_summary',progress=46 WHERE task_id={sql_lit(task_id)}")
+        query(f"UPDATE stella_report_tasks SET phase='generation',progress=62 WHERE task_id={sql_lit(task_id)}")
+        # Gemma's OpenAI-compatible endpoint responds reliably as an SSE stream.
+        # Aggregate only the public final-content deltas; never persist hidden reasoning.
+        result, streamed_parts, streamed_characters, next_progress = {}, [], 0, 66
+        for item in analyze_stream(context):
+            if item.get('event') == 'delta':
+                delta = str((item.get('data') or {}).get('text') or '')
+                streamed_parts.append(delta)
+                streamed_characters += len(delta)
+                # Progress represents received public output, never hidden reasoning.
+                if streamed_characters >= 160 and next_progress < 94:
+                    query(f"UPDATE stella_report_tasks SET progress={next_progress} WHERE task_id={sql_lit(task_id)}")
+                    next_progress += 7
+                    streamed_characters = 0
+            elif item.get('event') == 'complete':
+                result = item.get('data') or {}
+        if not result:
+            raise RuntimeError('报告任务未收到模型或规则编制结果。')
+        if not result.get('analysis') and streamed_parts:
+            result['analysis'] = ''.join(streamed_parts).strip()
+        result['text'] = result.get('analysis') or ''
+        actual_mode = 'llm' if result.get('status') == 'completed' and result.get('provider') == 'open_webui' else 'algorithm'
+        completion_status = 'completed' if actual_mode == 'llm' or context.get('execution_mode') == 'algorithm' else 'completed_with_fallback'
+        query(f"""UPDATE stella_report_tasks SET status={sql_lit(completion_status)},phase='completed',progress=100,
+          report_content={sql_lit(result.get('text','')[:40000])},request_id={sql_lit(result.get('request_id',''))},
+          source_summary={sql_lit(json.dumps({'routes':context['route_trace'],'fact_count':len(context['facts']),'requested_mode':context['execution_mode'],'actual_mode':actual_mode,'warning':result.get('warning',''),'report_snapshot':stella_report_snapshot(context)}, ensure_ascii=False))}::jsonb,
+          completed_at=now() WHERE task_id={sql_lit(task_id)}""")
+    except Exception as error:
+        app.logger.exception('stella report task failed')
+        query(f"UPDATE stella_report_tasks SET status='failed',phase='failed',error_message={sql_lit(str(error)[:500])},completed_at=now() WHERE task_id={sql_lit(task_id)}")
+
+@app.post('/api/stella-research/tasks')
+def create_stella_report_task():
+    payload = request.get_json(silent=True) or {}
+    try:
+        client_id = stella_client_id(payload)
+        ensure_stella_memory_storage()
+        context = stella_report_request(payload)
+        task_id = 'stella_task_' + uuid.uuid4().hex
+        query(f"""INSERT INTO stella_report_tasks (task_id,client_id,report_type,title,execution_mode,status,phase,progress,scope,source_summary)
+          VALUES ({sql_lit(task_id)},{sql_lit(client_id)},{sql_lit(context['report_type'])},{sql_lit(context['report_template'])},
+          {sql_lit(context['execution_mode'])},'queued','queued',5,{sql_lit(json.dumps(context['scope'], ensure_ascii=False))}::jsonb,
+          {sql_lit(json.dumps({'routes':context['route_trace'],'fact_count':len(context['facts']),'report_snapshot':stella_report_snapshot(context)}, ensure_ascii=False))}::jsonb)""")
+        threading.Thread(target=stella_run_report_task, args=(task_id, context), daemon=True, name=task_id[:36]).start()
+        return jsonify({'task_id':task_id, 'status':'queued', 'phase':'queued', 'progress':5, 'title':context['report_template']}), 202
+    except (ValueError, subprocess.CalledProcessError) as error:
+        return jsonify({'error':str(error)[:240]}), 400
+
+@app.get('/api/stella-research/tasks')
+def stella_report_tasks():
+    try:
+        client_id = stella_client_id(request.args)
+        ensure_stella_memory_storage()
+        rows = query(f"SELECT * FROM stella_report_tasks WHERE client_id={sql_lit(client_id)} ORDER BY created_at DESC LIMIT 40")
+        return jsonify({'tasks':[stella_report_task_payload(row) for row in rows]})
+    except (ValueError, subprocess.CalledProcessError) as error:
+        return jsonify({'error':str(error)[:240]}), 400
+
+@app.get('/api/stella-research/tasks/<task_id>')
+def stella_report_task_detail(task_id):
+    try:
+        client_id = stella_client_id(request.args)
+        ensure_stella_memory_storage()
+        if not re.fullmatch(r'stella_task_[a-f0-9]{32}', task_id): return jsonify({'error':'任务标识无效。'}), 404
+        rows = query(f"SELECT * FROM stella_report_tasks WHERE task_id={sql_lit(task_id)} AND client_id={sql_lit(client_id)}")
+        if not rows: return jsonify({'error':'任务不存在或不属于当前工作区。'}), 404
+        return jsonify({'task':stella_report_task_payload(rows[0])})
+    except (ValueError, subprocess.CalledProcessError) as error:
+        return jsonify({'error':str(error)[:240]}), 400
 
 @app.post('/api/stella-research/query/stream')
 def stella_research_query_stream():

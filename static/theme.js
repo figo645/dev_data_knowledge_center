@@ -4,13 +4,38 @@
     const token = (name, fallback) => styles.getPropertyValue(name).trim() || fallback;
     return { text: token('--text', '#18323a'), muted: token('--muted', '#61757b'), line: token('--line', '#dce5e5'), surface: token('--surface', '#ffffff'), canvas: token('--canvas', '#f7faf9'), cyan: token('--cyan', '#087e8b'), coral: token('--coral', '#b32f57'), chartGrid: token('--chart-grid', '#e1e9e9') };
   };
+  window.applyTeamProjectLinkage = ({ projectInput, teamInput, projectOptions, teamOptions, pairs = [] }) => {
+    const project = typeof projectInput === 'string' ? document.querySelector(projectInput) : projectInput;
+    const team = typeof teamInput === 'string' ? document.querySelector(teamInput) : teamInput;
+    const projectList = typeof projectOptions === 'string' ? document.querySelector(projectOptions) : projectOptions;
+    const teamList = typeof teamOptions === 'string' ? document.querySelector(teamOptions) : teamOptions;
+    if (!project || !team || !projectList || !teamList) return;
+    project._teamProjectLinkage = { team, projectList, teamList, relations:pairs.filter(item => item && item.project && item.team) };
+    const sync = (changed = '') => {
+      const linkage = project._teamProjectLinkage, relations = linkage.relations;
+      const selectedProject = project.value.trim(), selectedTeam = linkage.team.value.trim();
+      const validProjects = selectedTeam ? relations.filter(item => item.team === selectedTeam).map(item => item.project) : relations.map(item => item.project);
+      const validTeams = selectedProject ? relations.filter(item => item.project === selectedProject).map(item => item.team) : relations.map(item => item.team);
+      if (selectedProject && selectedTeam && !relations.some(item => item.project === selectedProject && item.team === selectedTeam)) {
+        (changed === 'team' ? project : team).value = '';
+      }
+      const setOptions = (node, values) => node.replaceChildren(...[...new Set(values)].sort().map(value => new Option(value, value)));
+      setOptions(linkage.projectList, validProjects); setOptions(linkage.teamList, validTeams);
+    };
+    if (!project.dataset.teamProjectLinkageBound) {
+      project.dataset.teamProjectLinkageBound = 'true';
+      project.addEventListener('change', () => sync('project'), true);
+      team.addEventListener('change', () => sync('team'), true);
+    }
+    sync();
+  };
   const key = 'delivery-analytics-theme';
   const theme = localStorage.getItem(key) || document.body.dataset.defaultTheme || 'light';
   document.body.dataset.theme = theme;
   const navGroups = [
     { id:'overview', label:'平台总览', items:[['/','星图总览']] },
-    { id:'pmo', label:'PMO 指挥台', items:[['/pmo-command','项目状态'],['/risk-actions','风险与行动']] },
-    { id:'process', label:'协作与过程治理', items:[['/meetings','会议治理'],['/knowledge-assets','产出物质量'],['/cmmi-assessment','CMMI 过程观察']] },
+    { id:'pmo', label:'PMO 指挥台', items:[['/pmo-command','项目状态'],['/risk-actions','风险与行动'],['/retrospectives','复盘']] },
+    { id:'process', label:'协作与过程治理', items:[['/meetings','沟通管理'],['/knowledge-assets','产出物质量'],['/cmmi-assessment','CMMI 过程观察']] },
     { id:'delivery', label:'研发效能洞察', items:[['/delivery-efficiency','交付效能'],['/comparison','横向排名'],['/sa-rankings','SA 效能'],['/workforce/teams','团队容量']] },
     { id:'operations', label:'运行与发布治理', items:[['/ops-tickets','运维工单'],['/devops-tickets','DevOps 工单'],['/cab-releases','发布治理']] },
     { id:'knowledge', label:'知识与智能体', items:[['/stella-research','星图智研'],['/knowledge-graph','知识图谱'],['/metric-encyclopedia','指标小百科'],['/ai-admin?panel=workflows','智能体工作流']] },
