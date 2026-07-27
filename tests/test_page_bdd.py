@@ -13,6 +13,7 @@ PAGES = {
     '/': {'title': '星图总览', 'script': 'theme.js'},
     '/pmo-command': {'title': '项目状态智能汇总', 'script': 'pmo_command.js'},
     '/risk-actions': {'title': '风险与行动中心', 'script': 'risk_actions.js'},
+    '/retrospectives': {'title': 'PMO 复盘', 'script': 'retrospectives.js'},
     '/delivery-efficiency': {'title': '交付效能看板', 'script': 'dashboard.js'},
     '/comparison': {'title': '横向排名', 'script': 'comparison.js'},
     '/sa-rankings': {'title': 'SA 效能排名', 'script': 'sa_rankings.js'},
@@ -31,7 +32,7 @@ PAGES = {
 }
 
 NAVIGATION_ROUTES = (
-    '/', '/pmo-command', '/risk-actions', '/delivery-efficiency', '/comparison', '/sa-rankings', '/meetings', '/knowledge-assets', '/metric-encyclopedia',
+    '/', '/pmo-command', '/risk-actions', '/retrospectives', '/delivery-efficiency', '/comparison', '/sa-rankings', '/meetings', '/knowledge-assets', '/metric-encyclopedia',
     '/knowledge-graph', '/cmmi-assessment',
 )
 
@@ -67,7 +68,7 @@ def test_given_any_workspace_when_the_navigation_is_loaded_then_the_user_sees_a_
     assert '.nav-group.is-collapsed .nav-subitems' in styles
     assert '.sidebar{position:static!important;height:auto!important;align-self:start}' in styles
     assert '.grouped-navigation .nav-item{position:relative;padding:7px 10px 7px 20px;font-size:12px}' in styles
-    assert "{ id:'pmo', label:'PMO 指挥台', items:[['/pmo-command','项目状态'],['/risk-actions','风险与行动']] }" in navigation
+    assert "{ id:'pmo', label:'PMO 指挥台', items:[['/pmo-command','项目状态'],['/risk-actions','风险与行动'],['/retrospectives','复盘']] }" in navigation
     assert "['/metric-encyclopedia','指标小百科']" in navigation
     assert "{ id:'operations', label:'运行与发布治理', items:[['/ops-tickets','运维工单'],['/devops-tickets','DevOps 工单'],['/cab-releases','发布治理']] }" in navigation
 
@@ -119,11 +120,90 @@ def test_given_a_workspace_user_when_user_guidance_is_opened_then_they_can_choos
     assert "guideButton.textContent = '用户指引'" in navigation
     assert "guideScript.src = '/static/user_guide.js'" in navigation
     assert '功能走马灯' in source and '全页面导览' in source
-    assert "path:'/delivery-efficiency'" in source and "path:'/pmo-command'" in source and "path:'/ai-admin?panel=system'" in source
+    assert "path:'/delivery-efficiency'" in source and "path:'/stella-research'" in source and "path:'/pmo-command'" in source and "path:'/retrospectives'" in source and "path:'/ai-admin?panel=system'" in source
+    assert '让每一张图都能说明自己' in source and '图表即问即答' in source
     assert 'target.scrollIntoView' in source and 'guide-spotlight' in source and 'guide-caption' in source
     assert '退出导览' in source and "event.key === 'Escape'" in source and 'prefers-reduced-motion' in source
     assert '.guide-showcase' in styles and '.guide-choice-grid' in styles and '.guide-spotlight' in styles
     assert '@media(max-width:640px)' in styles and '@media(prefers-reduced-motion:reduce)' in styles
+
+
+def test_given_a_new_pmo_workspace_when_it_is_released_then_navigation_overview_and_user_guidance_reference_the_same_destination():
+    navigation = (ROOT / 'static' / 'theme.js').read_text()
+    overview = (ROOT / 'templates' / 'stella_overview.html').read_text()
+    guide = (ROOT / 'static' / 'user_guide.js').read_text()
+
+    assert "['/retrospectives','复盘']" in navigation
+    assert 'href="/retrospectives"' in overview and '复盘与组织学习' in overview
+    assert "path:'/retrospectives'" in guide and '让每一次复盘成为下一次交付的证据' in guide and '先处理事项，再补充组织证据' in guide
+
+
+def test_given_project_and_delivery_team_filters_when_any_governance_workspace_is_used_then_they_share_one_valid_jira_relationship_set():
+    backend = (ROOT / 'app.py').read_text()
+    theme = (ROOT / 'static' / 'theme.js').read_text()
+
+    assert 'def organization_dimension_options()' in backend
+    assert 'team_project_pairs' in backend
+    assert 'organization_relations' in backend
+    assert 'FROM jira_issues ORDER BY project,team' in backend
+    assert "allowed_projects = {item['project'] for item in relations if not team_filter or item['team'] == team_filter}" in backend
+    assert 'window.applyTeamProjectLinkage' in theme
+    assert "!relations.some(item => item.project === selectedProject && item.team === selectedTeam)" in theme
+    assert "addEventListener('change', () => sync('project'), true)" in theme
+    for source_name, project_id, team_id in (
+        ('pmo_command.js', '#pmo-project-filter', '#pmo-team-filter'),
+        ('risk_actions.js', '#risk-project-filter', '#risk-team-filter'),
+        ('retrospectives.js', '#retro-project-filter', '#retro-team-filter'),
+    ):
+        source = (ROOT / 'static' / source_name).read_text()
+        if source_name == 'retrospectives.js':
+            assert 'refreshLinkedDimensions' in source and 'team_project_pairs' in source
+            assert "byId('retro-project-filter')" in source and "byId('retro-team-filter')" in source
+            assert 'reloadOnExactDimensionInput' in source and 'options.includes(value)' in source
+        else:
+            assert 'applyTeamProjectLinkage' in source
+            assert project_id in source and team_id in source
+
+
+def test_given_a_governance_candidate_when_it_reaches_a_terminal_state_then_pmo_must_record_evidence_and_can_review_its_audit_history(monkeypatch):
+    page = (ROOT / 'templates' / 'risk_actions.html').read_text()
+    source = (ROOT / 'static' / 'risk_actions.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+
+    assert '待研判 <i>→</i> 已派发' in page
+    assert 'id="governance-decision-dialog"' in page and '验证依据或决策说明' in page
+    assert 'terminalActions' in source and "new Set(['close','accept_risk','reject'])" in source
+    assert "fetch(`/api/risk-actions/${encodeURIComponent(itemId)}/history`)" in source
+    assert "if action in {'close','accept_risk','reject'} and len(note) < 6" in backend
+    assert "@app.get('/api/risk-actions/<item_id>/history')" in backend
+
+    def fake_query(sql):
+        if 'FROM governance_action_items WHERE item_id' in sql:
+            return [{'item_id':'gai_1','title':'候选事项','governance_status':'closed','decision_note':'已核验','updated_at':'2026-04-30'}]
+        if 'FROM governance_action_history' in sql:
+            return [{'action_code':'close','from_status':'pending_validation','to_status':'closed','actor_name':'PMO 界面操作','note':'验证通过','created_at':'2026-04-30'}]
+        return []
+    monkeypatch.setattr(web_app, 'query', fake_query)
+    response = web_app.app.test_client().get('/api/risk-actions/gai_1/history')
+    assert response.status_code == 200
+    assert response.get_json()['history'][0]['to_status'] == 'closed'
+
+
+def test_given_an_unassigned_candidate_when_a_user_changes_its_status_then_a_searchable_operator_becomes_the_default_owner_and_is_audited():
+    page = (ROOT / 'templates' / 'risk_actions.html').read_text()
+    risk_source = (ROOT / 'static' / 'risk_actions.js').read_text()
+    retro_page = (ROOT / 'templates' / 'retrospectives.html').read_text()
+    retro_source = (ROOT / 'static' / 'retrospectives.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+
+    assert 'id="risk-operator"' in page and '输入或选择；未派发时默认承接' in page
+    assert 'list="risk-assignee-options" data-assignee' in risk_source
+    assert 'operator_employee_id:operatorEmployeeId' in risk_source
+    assert 'id="retro-operator"' in retro_page
+    assert 'list="retro-assignee-options" data-assignee' in retro_source
+    assert "'accept': ('accepted', {'triage','assigned'})" in backend
+    assert '未派发事项请先填写本次操作人' in backend
+    assert 'actor_name,note' in backend
 
 
 def test_given_a_metric_governance_user_when_the_encyclopedia_is_opened_then_the_definition_formula_source_and_monthly_baseline_are_auditable(monkeypatch):
@@ -177,10 +257,11 @@ def test_given_a_user_opens_the_homepage_when_the_stella_architecture_is_rendere
     styles = (ROOT / 'static' / 'stella_overview.css').read_text()
 
     assert 'Stella AI-Native PMO 治理架构' in page
-    for target in ('/pmo-command', '/risk-actions', '/meetings', '/knowledge-graph', '/ops-tickets', '/delivery-efficiency'):
+    for target in ('/pmo-command', '/risk-actions', '/meetings', '/knowledge-graph', '/ops-tickets', '/delivery-efficiency', '/stella-research', '/metric-encyclopedia'):
         assert f'href="{target}"' in page
     assert 'AI-NATIVE PMO GOVERNANCE ARCHITECTURE' in page and '从信息噪音走向治理闭环' in page
     assert 'PMO 治理闭环' in page and '事实</li><li>洞察</li><li>判断</li><li>行动</li><li>复盘' in page
+    assert '智能分析与解释' in page and '图表智能解读' in page and '图表即问即答' in page
     assert '.architecture-card:focus-visible' in styles
     assert '.architecture-layer{display:grid;grid-template-columns:148px repeat(4,minmax(0,1fr))' in styles
     assert '.constellation' not in styles and 'orbit-line' not in page
@@ -338,6 +419,91 @@ def test_given_a_multimodal_knowledge_input_when_it_is_submitted_then_original_e
     assert "'ai_structure_mode':ai_mode" in backend
     assert "context.get('assessment_kind') == 'knowledge_ingestion'" in llm
     assert '原始内容' in llm and '可检索知识' in llm
+
+
+def test_given_a_pmo_retrospective_when_a_manager_uploads_reviews_and_summarizes_it_then_the_evidence_governance_loop_is_auditable():
+    page = (ROOT / 'templates' / 'retrospectives.html').read_text()
+    source = (ROOT / 'static' / 'retrospectives.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+    llm = (ROOT / 'llm_insights.py').read_text()
+
+    # Given a retrospective, the PMO can scope it and send its original meeting
+    # record through the same structured knowledge pipeline used by the graph.
+    assert 'id="retro-upload"' in page and 'name="file"' in page
+    assert 'id="retro-file-drop"' in page and 'id="retro-open-count"' in page
+    assert '选择本次需要复盘的候选事项' in page and '推进状态与验证' in page and '归档纪要并形成结论' in page
+    assert 'data-wizard-step="1"' in page and 'data-wizard-step="2"' in page and 'data-wizard-step="3"' in page
+    assert page.count('data-wizard-next') >= 3 and 'id="wizard-selection-notice"' in page
+    assert "knowledge_content_from_file(file)" in backend
+    assert "structure_knowledge(title, raw, 'PMO 复盘会议纪要')" in backend
+    assert "make_document('pmo_retrospective'" in backend
+    assert "save_knowledge_documents([document])" in backend
+    # When an action is still open, the page sends every lifecycle change back
+    # through the canonical risk-action transition endpoint instead of owning a second state machine.
+    assert "fetch(`/api/risk-actions/${encodeURIComponent(itemId)}/transition`" in source
+    assert "submit_validation" in source and "close" in source
+    assert 'syncUploadContext()' in source and "fileDrop.addEventListener('drop'" in source
+    assert 'retroState.selected' in source and 'action_ids:[...retroState.selected]' in source
+    # A retrospective may also be used to archive a learning record without an
+    # open governance item, so navigation itself must remain non-blocking.
+    assert 'function syncCandidateSelection()' in source
+    assert '当前未选择候选事项；可继续补充纪要或生成不含治理事项的复盘材料。' in source
+    assert 'function advanceWizard(event)' in source
+    assert 'event.preventDefault()' in source
+    assert "setRetrospectiveStep(Math.min(3,retroState.step+1))" in source
+    # Then the organization material has its own model template, deterministic
+    # fallback, range filters, and is saved as a reusable knowledge asset.
+    assert "assessment_kind':'retrospective_summary'" in backend
+    assert "make_document('pmo_retrospective_summary'" in backend
+    assert "retrospective_documents(filters, include_content=True)" in backend
+    assert "context.get('assessment_kind') == 'retrospective_summary'" in llm
+    assert '阶段概览；共性主题与待验证根因；治理事项闭环' in llm
+    assert '管理层行动建议：优先推动开放事项' in llm
+
+
+def test_given_a_filtered_retrospective_scope_when_a_pmo_generates_a_phase_material_then_it_uses_the_specialized_contract_and_persists_the_result(monkeypatch):
+    saved, captured = [], {}
+    filters = {'scope':'delivery','team':'团队 A','project':'项目 P','assignee':'','status':'','start':'2026-03','end':'2026-04'}
+    def fake_analyze(context):
+        captured['context'] = context
+        return {'mode':'fallback','text':'阶段材料','warning':'规则解读'}
+    monkeypatch.setattr(web_app, 'retrospective_filters', lambda _source: filters)
+    monkeypatch.setattr(web_app, 'retrospective_documents', lambda _filters, include_content: [{'title':'复盘纪要','metadata':{'scope':'delivery','period':'2026-04'}, 'content':'原始事实'}])
+    monkeypatch.setattr(web_app, 'retrospective_actions', lambda _filters, open_only: [{'title':'待验证事项','governance_status':'pending_validation'}])
+    monkeypatch.setattr(web_app, 'analyze', fake_analyze)
+    monkeypatch.setattr(web_app, 'save_knowledge_documents', lambda documents: saved.extend(documents))
+
+    response = web_app.app.test_client().post('/api/retrospectives/summary', json={'scope':'delivery','persist':True})
+
+    assert response.status_code == 200
+    assert captured['context']['assessment_kind'] == 'retrospective_summary'
+    assert captured['context']['scope'] == filters
+    assert response.get_json()['source_counts'] == {'retrospectives':1, 'governance_actions':1}
+    assert response.get_json()['analysis_mode'] == 'algorithm'
+    assert response.get_json()['analysis_label'] == '算法与受控事实解析'
+    assert len(saved) == 1 and saved[0]['source_type'] == 'pmo_retrospective_summary'
+
+
+def test_given_a_retrospective_summary_request_when_analysis_or_knowledge_persistence_fails_then_the_api_never_returns_an_html_error_page(monkeypatch):
+    filters = {'scope':'organization','team':'','project':'','assignee':'','status':'','start':'','end':''}
+    monkeypatch.setattr(web_app, 'retrospective_filters', lambda _source: filters)
+    monkeypatch.setattr(web_app, 'retrospective_documents', lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(web_app, 'retrospective_actions', lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(web_app, 'analyze', lambda _context: {'mode':'fallback','text':'算法结论','warning':'模型不可用'})
+    monkeypatch.setattr(web_app, 'save_knowledge_documents', lambda _documents: (_ for _ in ()).throw(RuntimeError('vector store unavailable')))
+
+    response = web_app.app.test_client().post('/api/retrospectives/summary', json={'persist':True})
+
+    assert response.status_code == 200
+    assert response.is_json and response.get_json()['analysis'] == '算法结论'
+    assert response.get_json()['analysis_mode'] == 'algorithm'
+    assert '未能写入知识库' in response.get_json()['persistence_warning']
+
+    monkeypatch.setattr(web_app, 'analyze', lambda _context: (_ for _ in ()).throw(RuntimeError('analysis unavailable')))
+    response = web_app.app.test_client().post('/api/retrospectives/summary', json={'persist':False})
+
+    assert response.status_code == 500
+    assert response.is_json and '复盘结论生成失败' in response.get_json()['error']
 
 
 def test_given_the_delivery_coupled_workforce_simulation_when_staffing_is_regenerated_then_headcount_and_monthly_rotation_follow_the_requested_organization_trajectory():
