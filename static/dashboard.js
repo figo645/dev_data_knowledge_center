@@ -13,6 +13,8 @@ let governanceChart;
 let governancePayload;
 let deliveryMixChart;
 let deliveryMixPayload;
+let importedMetricsPayload;
+const requestedScope = new URLSearchParams(window.location.search);
 
 async function get(url, options) {
   const response = await fetch(url, options);
@@ -23,9 +25,10 @@ function fill(select, values, selected) {
   select.replaceChildren(...values.map(item => new Option(item.label || item.value, item.value)));
   if (selected) select.value = selected;
 }
-function updateMembers() {
+function updateMembers(selected) {
   const values = catalog.members[dimension.value] || [];
-  fill(member, values, dimension.value === 'all' ? '全部' : values[0]?.value);
+  const fallback = dimension.value === 'all' ? '全部' : values[0]?.value;
+  fill(member, values, values.some(item => item.value === selected) ? selected : fallback);
   memberLabel.firstChild.textContent = dimension.options[dimension.selectedIndex].text;
 }
 function showChartError(message) {
@@ -140,8 +143,52 @@ function renderGovernanceUnavailable(error) {
   console.warn('Dashboard governance trend is unavailable.', error);
 }
 function escapeHtml(value) { const node = document.createElement('span'); node.textContent = value ?? ''; return node.innerHTML; }
+function renderImportedMetrics(payload) {
+  const note = document.querySelector('#imported-metrics-note');
+  const count = document.querySelector('#imported-metrics-count');
+  const rows = payload.facts || [];
+  importedMetricsPayload = payload;
+  note.textContent = payload.notice || '与当前时间、项目集或交付团队筛选联动。';
+  count.textContent = rows.length ? `${payload.summary?.fact_count || rows.length} 条补充事实` : '';
+  document.querySelector('#imported-metric-rows').innerHTML = rows.map(row => `<tr><td>${escapeHtml(row.period_label)}</td><td>${escapeHtml(row.metric_name)}</td><td>${fmt.format(row.metric_value)}</td><td>${escapeHtml(row.source_project)}</td><td>${escapeHtml(row.source_team)}</td><td title="${escapeHtml(row.source_filename || '')}">${escapeHtml(row.source_batch_id)}</td></tr>`).join('') || '<tr><td colspan="6">当前筛选范围没有补充导入指标。可在星图智研的数据清洗与导入中确认写入后，再选择对应的新项目集或交付团队。</td></tr>';
+}
+function renderImportedMetricsUnavailable(error) {
+  importedMetricsPayload = null;
+  document.querySelector('#imported-metrics-note').textContent = '补充导入指标暂不可读取；核心 Jira 效能指标仍可正常查看。';
+  document.querySelector('#imported-metrics-count').textContent = '';
+  document.querySelector('#imported-metric-rows').innerHTML = '<tr><td colspan="6">补充导入指标服务暂不可用。</td></tr>';
+  console.warn('Dashboard imported facts are unavailable.', error);
+}
+function promotionOptions() {
+  return '<option value="">不发布</option><option value="delivery_completed_count">完成事项</option><option value="delivery_completed_story_points">完成故事点</option><option value="defect_completed_count">完成缺陷</option>';
+}
+function openPromotionDialog() {
+  const facts = (importedMetricsPayload?.facts || []).filter(row => ['completed', 'closed'].includes(row.normalized_status));
+  const grouped = new Map(); facts.forEach(row => grouped.set(`${row.source_batch_id}|${row.metric_key}`, row));
+  const rows = [...grouped.values()]; const body = document.querySelector('#promotion-rows');
+  document.querySelector('#promotion-status').textContent = rows.length ? '' : '当前筛选范围没有可发布的已完成或已关闭补充事实。请先在导入时完成状态映射。';
+  body.innerHTML = rows.map(row => `<label data-promotion><span><strong>${escapeHtml(row.metric_name)}</strong><small>${escapeHtml(row.source_batch_id)} · ${escapeHtml(row.period_label)} · ${escapeHtml(row.source_status || '无源状态')}</small></span><select data-batch="${escapeHtml(row.source_batch_id)}" data-metric="${escapeHtml(row.metric_key)}">${promotionOptions()}</select></label>`).join('') || '<p>无可审核发布的指标。</p>';
+  document.querySelector('#confirm-promotion').disabled = !rows.length;
+  document.querySelector('#promotion-dialog').showModal();
+}
+async function confirmPromotion() {
+  const selections = [...document.querySelectorAll('[data-promotion] select')].map(select => ({source_batch_id:select.dataset.batch, source_metric_key:select.dataset.metric, target_metric_key:select.value})).filter(item => item.target_metric_key);
+  if (!selections.length) { document.querySelector('#promotion-status').textContent = '请选择至少一个指标的正式交付口径。'; return; }
+  const button = document.querySelector('#confirm-promotion'); button.disabled = true;
+  try {
+    const data = await get('/api/imported-metrics/promote', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({promotions:selections})});
+    document.querySelector('#promotion-status').textContent = data.message; await refresh();
+    window.setTimeout(() => document.querySelector('#promotion-dialog').close(), 700);
+  } catch (error) { document.querySelector('#promotion-status').textContent = error.message; button.disabled = false; }
+}
+function updateLocation(params) {
+  const url = new URL(window.location.href);
+  ['grain', 'dimension', 'value'].forEach(key => url.searchParams.set(key, params.get(key)));
+  window.history.replaceState({}, '', url);
+}
 async function refresh() {
   const params = new URLSearchParams({ grain: grain.value, dimension: dimension.value, value: member.value });
+  updateLocation(params);
   // Delivery metrics are the required dashboard contract. Governance is an additive
   // capability, so an older backend must not turn its missing endpoint into a full-page failure.
   const data = await get(`/api/metrics?${params}`);
@@ -152,7 +199,8 @@ async function refresh() {
   document.querySelector('#points').textContent = `${fmt.format(summary.delivery_points || 0)} SP`;
   document.querySelector('#issues').textContent = fmt.format(summary.completed_delivery || 0);
   document.querySelector('#trend-title').textContent = `按完成${label}`;
-  document.querySelector('#table-title').textContent = `${label}明细`;
+  document.querySelector('#table-title').textContent = `Jira ${label}交付明细`;
+  document.querySelector('#jira-detail-note').textContent = `仅包含按 Resolved 聚合的 Jira 已完成交付事实；当前范围内的补充导入 EAV 请在上方“补充导入指标”查看，确认写入即已生效，无需额外审核。`;
   document.querySelector('#period-heading').textContent = `完成${label}`;
   document.querySelector('#rows').innerHTML = data.periods.map(row => `<tr><td>${escapeHtml(row.period_label)}</td><td>${fmt.format(row.completed_delivery)}</td><td>${fmt.format(row.delivery_points)} SP</td><td>${fmt.format(row.completed_defects)}</td><td>${rate(row.throughput_per_100_points)}</td><td>${rate(row.defects_per_100_points)}</td></tr>`).join('') || '<tr><td colspan="6">当前筛选条件下没有可统计的已完成事项。</td></tr>';
   renderChart(data.periods);
@@ -170,10 +218,17 @@ async function refresh() {
   } catch (error) {
     renderGovernanceUnavailable(error);
   }
+  try {
+    renderImportedMetrics(await get(`/api/imported-metrics?${params}`));
+  } catch (error) {
+    renderImportedMetricsUnavailable(error);
+  }
 }
 async function initialize() {
   catalog = await get('/api/options');
-  fill(grain, catalog.grains, 'month'); fill(dimension, catalog.dimensions, 'all'); updateMembers();
+  fill(grain, catalog.grains, requestedScope.get('grain') || 'month');
+  fill(dimension, catalog.dimensions, requestedScope.get('dimension') || 'all');
+  updateMembers(requestedScope.get('value'));
   statuses.value = catalog.completed_statuses.join('\n'); await refresh();
   grain.addEventListener('change', refresh);
   dimension.addEventListener('change', () => { updateMembers(); refresh(); });
@@ -181,6 +236,8 @@ async function initialize() {
   window.addEventListener('resize', () => { chart?.resize(); deliveryMixChart?.resize(); governanceChart?.resize(); });
 }
 document.querySelector('#settings').addEventListener('click', () => dialog.showModal());
+document.querySelector('#review-imported-metrics').addEventListener('click', openPromotionDialog);
+document.querySelector('#confirm-promotion').addEventListener('click', confirmPromotion);
 document.querySelector('#save').addEventListener('click', async event => {
   event.preventDefault();
   await get('/api/settings/completed-statuses', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ statuses: statuses.value.split('\n') }) });

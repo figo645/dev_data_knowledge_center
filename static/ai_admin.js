@@ -172,3 +172,68 @@ const initialLoaders = selectedPanel === 'overview'
 Promise.all(initialLoaders).catch((error)=>setMessage('model-config-message',error.message,'error'));
 if (selectedPanel === 'overview' || selectedPanel === 'queues') queueTimer=window.setInterval(loadQueues,5000);
 window.addEventListener('beforeunload',()=>window.clearInterval(queueTimer));
+
+const dataAgentFields = [
+  ['period_column','周期/日期列'], ['team_column','交付团队列'], ['project_column','项目集列'],
+  ['metric_key_column','指标名称列'], ['metric_value_column','指标值列']
+];
+let dataAgentState = null;
+
+function dataAgentJson(response, fallback) { return response.json().then((payload) => { if (!response.ok) throw new Error(payload.error || fallback); return payload; }); }
+function dataAgentOptions(columns, selected) { return `<option value="">不映射</option>${columns.map((column)=>`<option value="${esc(column)}" ${column === selected ? 'selected' : ''}>${esc(column)}</option>`).join('')}`; }
+function dataAgentMappingValue() {
+  const mapping = {};
+  dataAgentFields.forEach(([key])=>{ mapping[key] = byId(`data-agent-${key}`).value; });
+  mapping.time_grain = byId('data-agent-time-grain').value;
+  mapping.dimension_type = byId('data-agent-dimension-type').value;
+  mapping.metric_key_constant = byId('data-agent-metric-key-constant').value.trim();
+  return mapping;
+}
+function renderDataAgentPreview(payload) {
+  dataAgentState = {...dataAgentState, mapping:payload.mapping};
+  const rows = payload.preview || [];
+  byId('data-agent-plan').textContent = JSON.stringify(payload.mapping, null, 2);
+  byId('data-agent-preview-summary').textContent = `源数据 ${payload.summary?.source_rows || 0} 行；可导入 ${payload.summary?.valid_rows || 0} 行；拒绝 ${payload.summary?.rejected_rows || 0} 行。`;
+  const columns = ['source_row','time_grain','period_label','dimension_type','dimension_value','metric_key','metric_value'];
+  byId('data-agent-preview').innerHTML = rows.length ? `<table><thead><tr>${columns.map((column)=>`<th>${esc(column)}</th>`).join('')}</tr></thead><tbody>${rows.map((row)=>`<tr>${columns.map((column)=>`<td>${esc(row[column])}</td>`).join('')}</tr>`).join('')}</tbody></table>` : '<p class="health-message">当前映射没有生成可导入行。</p>';
+  byId('data-agent-confirm').disabled = !rows.length;
+}
+function renderDataAgentMapping(payload) {
+  const mapping = payload.mapping || {}, columns = payload.columns || [];
+  byId('data-agent-analysis').textContent = [payload.analysis_label || '规则与算法映射', payload.warning].filter(Boolean).join(' · ');
+  byId('data-agent-mapping-fields').innerHTML = dataAgentFields.map(([key,label])=>`<label>${label}<select id="data-agent-${key}">${dataAgentOptions(columns, mapping[key])}</select></label>`).join('')
+    + `<label>时间粒度<select id="data-agent-time-grain">${['month','week','quarter','year','sprint'].map((value)=>`<option value="${value}" ${mapping.time_grain === value ? 'selected' : ''}>${value}</option>`).join('')}</select></label>`
+    + `<label>聚合维度<select id="data-agent-dimension-type">${[['all','组织'],['team','交付团队'],['project','项目集']].map(([value,label])=>`<option value="${value}" ${mapping.dimension_type === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>`
+    + `<label class="full">固定指标名称（未映射指标名称列时使用）<input id="data-agent-metric-key-constant" value="${esc(mapping.metric_key_constant || '')}" placeholder="例如：release_lead_time"></label>`;
+  byId('data-agent-mapping-stage').hidden = false;
+  renderDataAgentPreview(payload);
+}
+async function analyzeDataAgentFile() {
+  const file = byId('data-agent-file').files[0]; if (!file) { setMessage('data-agent-message','请选择 Excel 或 CSV 文件。','error'); return; }
+  const button = byId('data-agent-analyze'); button.disabled = true; button.textContent = '正在分析…'; setMessage('data-agent-message','仅发送列名和前 12 行样本给当前所选模型；模型关闭时使用规则映射。');
+  try { const body = new FormData(); body.append('file', file); const response = await fetch('/api/admin/data-agent/analyze',{method:'POST',body}); const payload = await dataAgentJson(response,'数据智能体分析失败'); dataAgentState = payload; renderDataAgentMapping(payload); setMessage('data-agent-message',`已生成映射建议：${payload.filename}`,'reachable'); }
+  catch (error) { setMessage('data-agent-message',error.message,'error'); }
+  finally { button.disabled = false; button.textContent = '分析并生成映射'; }
+}
+async function previewDataAgentMapping() {
+  if (!dataAgentState?.batch_id) return; const button = byId('data-agent-preview-button'); button.disabled = true;
+  try { const response = await fetch('/api/admin/data-agent/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({batch_id:dataAgentState.batch_id,mapping:dataAgentMappingValue()})}); renderDataAgentPreview(await dataAgentJson(response,'映射预览失败')); setMessage('data-agent-message','映射预览已更新；请核对后确认导入。','reachable'); }
+  catch (error) { setMessage('data-agent-message',error.message,'error'); }
+  finally { button.disabled = false; }
+}
+async function confirmDataAgentImport() {
+  if (!dataAgentState?.batch_id || !window.confirm('确认写入补充 EAV 事实？此操作不会覆盖 Jira 自动指标。')) return;
+  const button = byId('data-agent-confirm'); button.disabled = true;
+  try { const response = await fetch('/api/admin/data-agent/confirm',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({batch_id:dataAgentState.batch_id,mapping:dataAgentMappingValue()})}); const payload = await dataAgentJson(response,'确认导入失败'); setMessage('data-agent-message',payload.message,'reachable'); byId('data-agent-confirm').disabled = true; }
+  catch (error) { setMessage('data-agent-message',error.message,'error'); button.disabled = false; }
+}
+function mountDataAgent() {
+  const root = document.querySelector('[data-admin-panel="system"] .admin-split'); if (!root || byId('data-agent-open')) return;
+  const card = document.createElement('article'); card.className = 'control-card';
+  card.innerHTML = '<h3>数据智能体</h3><p class="health-message">上传 Excel 或 CSV，生成受控字段映射并预览补充 EAV 事实。原始文件仅在服务内存保留 30 分钟，确认前不会写入数据库。</p><button id="data-agent-open" class="secondary-action" type="button">打开数据导入智能体</button>';
+  root.append(card);
+  const dialog = document.createElement('dialog'); dialog.id = 'data-agent-dialog'; dialog.className = 'admin-dialog';
+  dialog.innerHTML = '<form method="dialog"><div class="dialog-title"><div><p class="section-kicker">DATA AGENT</p><h2>数据导入智能体</h2></div><button value="cancel" aria-label="关闭">x</button></div><p class="workflow-detail-summary">模型只提出字段映射建议；系统只执行固定、可审计的转换计划，不执行模型生成的任意脚本。</p><label class="full">源文件<input id="data-agent-file" type="file" accept=".xlsx,.xls,.csv"></label><div class="model-fields"><button id="data-agent-analyze" class="health-button" type="button">分析并生成映射</button><p id="data-agent-message" class="health-message" aria-live="polite"></p></div><section id="data-agent-mapping-stage" hidden><p id="data-agent-analysis" class="health-message"></p><div id="data-agent-mapping-fields" class="form-grid"></div><div class="model-fields"><button id="data-agent-preview-button" class="secondary-action" type="button">更新映射预览</button><button id="data-agent-confirm" class="health-button" type="button" disabled>确认导入补充 EAV</button></div><p id="data-agent-preview-summary" class="health-message"></p><details><summary>受控转换计划（非可执行脚本）</summary><pre id="data-agent-plan"></pre></details><div id="data-agent-preview" class="table-wrap"></div></section></form>';
+  document.body.append(dialog); byId('data-agent-open').addEventListener('click',()=>dialog.showModal()); byId('data-agent-analyze').addEventListener('click',analyzeDataAgentFile); byId('data-agent-preview-button').addEventListener('click',previewDataAgentMapping); byId('data-agent-confirm').addEventListener('click',confirmDataAgentImport);
+}
+mountDataAgent();

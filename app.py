@@ -3,6 +3,7 @@ import html
 import hashlib
 import io
 import json
+import math
 import os
 import subprocess
 import threading
@@ -26,7 +27,7 @@ app.config['MAX_CONTENT_LENGTH'] = 15 * 1024 * 1024
 @app.after_request
 def refresh_retrospective_frontend(response):
     """Keep the wizard script fresh while the local Flask service is iterated."""
-    if request.path == '/static/retrospectives.js':
+    if request.path in {'/static/retrospectives.js', '/static/stella_research.js', '/static/stella_research.css', '/static/dashboard.js', '/static/dashboard.css'}:
         response.cache_control.no_cache = True
         response.cache_control.must_revalidate = True
     return response
@@ -132,6 +133,26 @@ KNOWLEDGE_RELATION_WORKER_STARTED = False
 PMO_SIGNAL_CACHE = {'created_at': 0, 'value': None}
 PMO_SIGNAL_CACHE_LOCK = threading.Lock()
 PMO_SIGNAL_CACHE_TTL_SECONDS = 60
+DATA_AGENT_BATCHES = {}
+DATA_AGENT_BATCH_LOCK = threading.Lock()
+DATA_AGENT_BATCH_TTL_SECONDS = 30 * 60
+DATA_AGENT_MAX_ROWS = 2000
+DATA_AGENT_MAX_FILE_BYTES = 6 * 1024 * 1024
+DATA_AGENT_FIELDS = ('period_column', 'team_column', 'project_column', 'status_column', 'status_constant', 'status_mappings', 'metric_key_column', 'metric_value_column', 'time_grain', 'dimension_type', 'metric_key_constant', 'team_constant', 'project_constant', 'period_constant', 'metric_mappings')
+DATA_AGENT_AGGREGATIONS = {'sum', 'average', 'count', 'min', 'max', 'latest'}
+DATA_AGENT_FILTER_OPERATORS = {'equals', 'not_equals', 'contains', 'not_contains', 'not_empty', 'empty', 'in'}
+DATA_AGENT_METRIC_LABELS = {
+    **{item['metric_key']:item['name'] for item in METRIC_ENCYCLOPEDIA if item.get('metric_key') and item.get('name')},
+    'planned_requirement_effort_hours':'计划需求投入工时',
+    'planned_requirement_count':'计划需求数量',
+    'planned_business_requirement_count':'计划业务需求数量',
+    'planned_technical_requirement_count':'计划技术需求数量',
+    'custom_imported_metric':'自定义导入指标',
+}
+DATA_AGENT_STATUS_LABELS = {
+    'not_started':'待开始', 'in_progress':'进行中', 'completed':'已完成',
+    'closed':'已关闭', 'cancelled':'已取消', 'unmapped':'未映射',
+}
 GOVERNANCE_STATUS = {
     'triage': '待研判', 'assigned': '已派发', 'accepted': '已接受', 'in_progress': '处理中',
     'pending_validation': '待验证', 'closed': '已关闭', 'risk_accepted': '风险已接受', 'rejected': '不成立',
@@ -183,6 +204,340 @@ set_capability_provider(ai_capability_enabled)
 def query(sql):
     result = subprocess.run([PSQL, DATABASE_URL, "--csv", "-v", "ON_ERROR_STOP=1", "-c", sql], text=True, capture_output=True, check=True)
     return list(csv.DictReader(result.stdout.splitlines())) if result.stdout else []
+
+def data_agent_cleanup_batches():
+    now = time.time()
+    with DATA_AGENT_BATCH_LOCK:
+        for batch_id, item in list(DATA_AGENT_BATCHES.items()):
+            if now - item['created_at'] > DATA_AGENT_BATCH_TTL_SECONDS:
+                DATA_AGENT_BATCHES.pop(batch_id, None)
+
+def data_agent_import_fingerprint(batch, mapping):
+    """Prevent an identical source and governed mapping from being confirmed twice."""
+    payload = {'columns':batch.get('columns') or [], 'rows':batch.get('rows') or [], 'mapping':mapping}
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+def data_agent_read_frame(file):
+    filename = file.filename or ''
+    extension = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
+    if extension not in {'xlsx', 'xls', 'csv'}:
+        raise ValueError('数据智能体仅支持 .xlsx、.xls 或 .csv 文件。')
+    content = file.read()
+    if not content:
+        raise ValueError('上传文件为空。')
+    if len(content) > DATA_AGENT_MAX_FILE_BYTES:
+        raise ValueError('单次文件最大为 6 MB。')
+    try:
+        frame = pd.read_csv(io.BytesIO(content), dtype=object) if extension == 'csv' else pd.read_excel(io.BytesIO(content), dtype=object)
+    except Exception as error:
+        raise ValueError(f'无法解析表格：{str(error)[:160]}') from error
+    frame.columns = [str(column).strip() for column in frame.columns]
+    if not len(frame.columns) or len(frame) == 0:
+        raise ValueError('表格没有可分析的数据。')
+    if len(frame) > DATA_AGENT_MAX_ROWS:
+        raise ValueError(f'单次最多分析 {DATA_AGENT_MAX_ROWS} 行。')
+    rows = []
+    for row_number, (_, source) in enumerate(frame.iterrows(), start=2):
+        values = {column: normalize_cell(source[column]) for column in frame.columns}
+        if any(value not in (None, '') for value in values.values()):
+            rows.append({'_source_row': row_number, **values})
+    if not rows:
+        raise ValueError('未发现可导入的有效数据行。')
+    return filename, list(frame.columns), rows
+
+def data_agent_column(columns, *keywords):
+    normalized = {column: re.sub(r'[\s_\-（）()]', '', column).lower() for column in columns}
+    for keyword in keywords:
+        token = re.sub(r'[\s_\-（）()]', '', keyword).lower()
+        matched = next((column for column, value in normalized.items() if value == token), None)
+        if matched:
+            return matched
+    for keyword in keywords:
+        token = re.sub(r'[\s_\-（）()]', '', keyword).lower()
+        matched = next((column for column, value in normalized.items() if token in value), None)
+        if matched:
+            return matched
+    return ''
+
+def data_agent_default_mapping(columns):
+    team = data_agent_column(columns, '交付团队', '团队', 'delivery team', 'team')
+    project = data_agent_column(columns, '项目集', '项目', 'project')
+    metric_key = data_agent_column(columns, '指标', '指标名称', 'metric key', 'metric', '度量项')
+    metric_value = data_agent_column(columns, '指标值', '数值', '值', 'metric value', 'value', '数量', '预估工时', '工时', 'hours', 'effort')
+    return {'period_column':data_agent_column(columns, '周期', '月份', '日期', '时间', 'period', 'month', 'date'),
+            'team_column':team, 'project_column':project, 'metric_key_column':metric_key,
+            'metric_value_column':metric_value, 'time_grain':'month',
+            'dimension_type':'team' if team else ('project' if project else 'all'),
+            'status_column':data_agent_column(columns, '状态', 'status', 'state', '进度'), 'status_constant':'', 'status_mappings':[],
+            'metric_key_constant':'', 'team_constant':'', 'project_constant':'', 'period_constant':'', 'metric_mappings':[]}
+
+def data_agent_sanitize_mapping(mapping, columns):
+    mapping = mapping if isinstance(mapping, dict) else {}
+    default = data_agent_default_mapping(columns)
+    clean = {}
+    for field in ('period_column', 'team_column', 'project_column', 'status_column', 'metric_key_column', 'metric_value_column'):
+        value = str(mapping.get(field, default[field]) or '').strip()
+        clean[field] = value if value in columns else ''
+    clean['time_grain'] = str(mapping.get('time_grain', default['time_grain']) or 'month').strip()
+    clean['time_grain'] = clean['time_grain'] if clean['time_grain'] in GRAINS else 'month'
+    clean['dimension_type'] = str(mapping.get('dimension_type', default['dimension_type']) or 'all').strip()
+    clean['dimension_type'] = clean['dimension_type'] if clean['dimension_type'] in DIMENSIONS else 'all'
+    clean['metric_key_constant'] = re.sub(r'[^a-zA-Z0-9_.:\-]', '_', str(mapping.get('metric_key_constant', '') or '').strip())[:120]
+    clean['team_constant'] = str(mapping.get('team_constant', '') or '').strip()[:160]
+    clean['project_constant'] = str(mapping.get('project_constant', '') or '').strip()[:160]
+    clean['status_constant'] = str(mapping.get('status_constant', '') or '').strip()
+    clean['status_constant'] = clean['status_constant'] if clean['status_constant'] in DATA_AGENT_STATUS_LABELS and clean['status_constant'] != 'unmapped' else ''
+    clean['status_mappings'] = []
+    for item in (mapping.get('status_mappings') if isinstance(mapping.get('status_mappings'), list) else [])[:40]:
+        item = item if isinstance(item, dict) else {}
+        source_value = str(item.get('source_value') or '').strip()[:160]
+        normalized_status = str(item.get('normalized_status') or '').strip()
+        if source_value and normalized_status in DATA_AGENT_STATUS_LABELS and normalized_status != 'unmapped':
+            clean['status_mappings'].append({'source_value':source_value, 'normalized_status':normalized_status})
+    period_constant = pd.to_datetime(mapping.get('period_constant'), errors='coerce')
+    clean['period_constant'] = '' if pd.isna(period_constant) else str(period_constant.date())
+    if not clean['metric_key_constant']:
+        clean['metric_key_constant'] = 'custom_imported_metric'
+    raw_metric_mappings = mapping.get('metric_mappings') if isinstance(mapping.get('metric_mappings'), list) else []
+    has_explicit_metric_mappings = bool(raw_metric_mappings)
+    if not raw_metric_mappings:
+        raw_metric_mappings = [{'metric_key':clean['metric_key_constant'], 'metric_key_column':clean['metric_key_column'], 'value_column':clean['metric_value_column'], 'aggregation':'sum', 'filters':[]}]
+    clean['metric_mappings'] = []
+    for item in raw_metric_mappings[:12]:
+        item = item if isinstance(item, dict) else {}
+        raw_metric_key = str(item.get('metric_key') or clean['metric_key_constant']).strip()
+        metric_name = str(item.get('metric_name') or '').strip()[:120]
+        label_to_key = {label:key for key, label in DATA_AGENT_METRIC_LABELS.items()}
+        if metric_name:
+            metric_key = label_to_key.get(metric_name)
+            if not metric_key:
+                metric_key = 'custom_metric_' + hashlib.sha256(metric_name.encode('utf-8')).hexdigest()[:16]
+        else:
+            metric_key = re.sub(r'[^a-zA-Z0-9_.:\-]', '_', raw_metric_key)[:120]
+            metric_name = DATA_AGENT_METRIC_LABELS.get(metric_key, '自定义导入指标')
+        metric_key_column = str(item.get('metric_key_column') or ('' if has_explicit_metric_mappings else clean['metric_key_column'])).strip()
+        value_column = str(item.get('value_column') or clean['metric_value_column']).strip()
+        aggregation = str(item.get('aggregation') or 'sum').strip()
+        if metric_key and aggregation in DATA_AGENT_AGGREGATIONS and (value_column in columns or aggregation == 'count'):
+            filters = []
+            for condition in (item.get('filters') if isinstance(item.get('filters'), list) else [])[:6]:
+                condition = condition if isinstance(condition, dict) else {}
+                column = str(condition.get('column') or '').strip()
+                operator = str(condition.get('operator') or 'equals').strip()
+                value = str(condition.get('value') or '').strip()[:160]
+                if column in columns and operator in DATA_AGENT_FILTER_OPERATORS and (value or operator in {'not_empty', 'empty'}):
+                    filters.append({'column':column, 'operator':operator, 'value':value})
+            clean['metric_mappings'].append({'metric_key':metric_key, 'metric_name':metric_name, 'metric_key_column':metric_key_column if metric_key_column in columns else '', 'value_column':value_column if value_column in columns else '', 'aggregation':aggregation, 'filters':filters})
+    if not clean['metric_mappings']:
+        clean['metric_mappings'] = [{'metric_key':clean['metric_key_constant'], 'metric_name':DATA_AGENT_METRIC_LABELS.get(clean['metric_key_constant'], '自定义导入指标'), 'metric_key_column':clean['metric_key_column'], 'value_column':clean['metric_value_column'], 'aggregation':'sum', 'filters':[]}]
+    return clean
+
+def data_agent_filter_matches(row, filters):
+    for condition in filters:
+        actual = str(row.get(condition['column']) or '').strip()
+        expected = condition['value']
+        operator = condition['operator']
+        if operator == 'equals' and actual != expected: return False
+        if operator == 'not_equals' and actual == expected: return False
+        if operator == 'contains' and expected not in actual: return False
+        if operator == 'not_contains' and expected in actual: return False
+        if operator == 'not_empty' and not actual: return False
+        if operator == 'empty' and actual: return False
+        if operator == 'in' and actual not in {item.strip() for item in expected.split(',') if item.strip()}: return False
+    return True
+
+def data_agent_suggest_normalized_status(value):
+    token = str(value or '').strip().lower()
+    if any(item in token for item in ('已关闭', '关闭', 'closed')): return 'closed'
+    if any(item in token for item in ('已完成', '完成', '已解决', '解决', 'done', 'resolved', 'completed', 'complete')): return 'completed'
+    if any(item in token for item in ('取消', '终止', 'cancel')): return 'cancelled'
+    if any(item in token for item in ('进行', '开发', '处理中', 'in progress', 'doing')): return 'in_progress'
+    return 'not_started'
+
+def data_agent_status_values(rows, columns=None):
+    columns = columns or []
+    return {column:list(dict.fromkeys(str(row.get(column) or '').strip() for row in rows if str(row.get(column) or '').strip()))[:24] for column in columns}
+
+def data_agent_apply_status_defaults(mapping, rows):
+    column = mapping.get('status_column')
+    if column and not mapping.get('status_mappings'):
+        mapping['status_mappings'] = [{'source_value':value, 'normalized_status':data_agent_suggest_normalized_status(value)}
+                                      for value in data_agent_status_values(rows, [column]).get(column, [])]
+    return mapping
+
+def data_agent_transform_rows(rows, mapping):
+    if not (mapping['period_column'] or mapping['period_constant']) or not mapping.get('metric_mappings'):
+        raise ValueError('请至少映射“周期/日期”和一个指标。')
+    transformed, rejected = [], []
+    for row in rows:
+        parsed = pd.to_datetime(row.get(mapping['period_column']) if mapping['period_column'] else mapping['period_constant'], errors='coerce')
+        if pd.isna(parsed):
+            rejected.append({'source_row':row['_source_row'], 'reason':'周期或日期无法解析'})
+            continue
+        period = parsed.date().replace(day=1)
+        team = str(row.get(mapping['team_column']) or '').strip() if mapping['team_column'] else mapping['team_constant']
+        project = str(row.get(mapping['project_column']) or '').strip() if mapping['project_column'] else mapping['project_constant']
+        source_status = str(row.get(mapping['status_column']) or '').strip() if mapping.get('status_column') else ''
+        status_lookup = {item['source_value']:item['normalized_status'] for item in mapping.get('status_mappings', [])}
+        normalized_status = status_lookup.get(source_status, mapping.get('status_constant') or 'unmapped')
+        dimension_type = mapping['dimension_type']
+        dimension_value = {'team':team or '未分配交付团队', 'project':project or '未分配项目集', 'all':'全部'}[dimension_type]
+        label = {'month':period.strftime('%Y-%m'), 'quarter':f'{period.year}-Q{((period.month - 1) // 3) + 1}', 'year':str(period.year), 'week':f'{period.isocalendar().year}-W{period.isocalendar().week:02d}'}.get(mapping['time_grain'], period.strftime('%Y-%m'))
+        row_valid = False
+        row_eligible = False
+        for metric in mapping['metric_mappings']:
+            if not data_agent_filter_matches(row, metric.get('filters', [])):
+                continue
+            row_eligible = True
+            if metric['aggregation'] == 'count':
+                value = 1.0
+            else:
+                try: value = float(str(row.get(metric['value_column']) or '').replace(',', ''))
+                except (TypeError, ValueError): value = None
+            if value is None or not math.isfinite(value):
+                continue
+            metric_key = str(row.get(metric['metric_key_column']) or '').strip() if metric.get('metric_key_column') else metric['metric_key']
+            metric_key = re.sub(r'[^a-zA-Z0-9_.:\-]', '_', metric_key)[:120] or 'custom_imported_metric'
+            transformed.append({'source_row':row['_source_row'], 'time_grain':mapping['time_grain'], 'period_start':str(period),
+                                'period_label':label, 'dimension_type':dimension_type, 'dimension_value':dimension_value,
+                                'metric_key':metric_key, 'metric_value':round(value, 6), 'aggregation':metric['aggregation'], 'team':team, 'project':project,
+                                'source_status':source_status, 'normalized_status':normalized_status})
+            row_valid = True
+        if row_eligible and not row_valid:
+            rejected.append({'source_row':row['_source_row'], 'reason':'指标列无法按所选聚合方式解析'})
+    if not transformed:
+        raise ValueError('映射后没有可导入的数据；请检查周期和指标值列。')
+    grouped = {}
+    for row in transformed:
+        key = tuple(row[field] for field in ('time_grain','period_start','period_label','dimension_type','dimension_value','metric_key','aggregation','team','project','source_status','normalized_status'))
+        grouped.setdefault(key, []).append(row)
+    aggregated = []
+    for key, values in grouped.items():
+        aggregation = values[0]['aggregation']; numbers = [row['metric_value'] for row in values]
+        value = {'sum':sum(numbers), 'count':sum(numbers), 'average':sum(numbers) / len(numbers), 'min':min(numbers), 'max':max(numbers), 'latest':values[-1]['metric_value']}[aggregation]
+        item = {field:values[0][field] for field in values[0] if field != 'aggregation'}
+        item['source_row'] = min(row['source_row'] for row in values); item['metric_value'] = round(value, 6)
+        aggregated.append(item)
+    return aggregated, rejected
+
+def data_agent_mapping_suggestion(columns, rows, import_instructions=''):
+    mapping = data_agent_sanitize_mapping(data_agent_default_mapping(columns), columns)
+    recommendations = data_agent_reference_options(columns, mapping, import_instructions)
+    result = analyze({'assessment_kind':'data_import_mapping', 'title':'数据智能体字段映射',
+                      'columns':columns, 'sample_rows':[{key:value for key, value in row.items() if key != '_source_row'} for row in rows[:12]],
+                      'allowed_mapping_fields':list(DATA_AGENT_FIELDS), 'deterministic_mapping':mapping,
+                      'import_instructions':str(import_instructions or '')[:1200],
+                      'metric_name_recommendations':recommendations['recommended_metric_keys'], 'max_tokens':420})
+    if result.get('mode') == 'llm':
+        try:
+            candidate = json.loads(re.sub(r'^```(?:json)?\s*|\s*```$', '', result.get('text','').strip(), flags=re.I))
+            mapping = data_agent_sanitize_mapping(candidate.get('mapping', candidate), columns)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            result = {**result, 'mode':'fallback', 'warning':'模型映射结果未满足受控 JSON 格式，已使用规则映射。'}
+    return data_agent_apply_status_defaults(mapping, rows), result
+
+def data_agent_missing_questions(mapping, requirement_ledger=False):
+    questions = []
+    if not mapping.get('project_column') and not mapping.get('project_constant'):
+        questions.append({'field':'project_constant', 'label':'项目集', 'hint':'此文件未识别项目集，请输入本次导入归属的项目集。', 'required':requirement_ledger})
+    if not mapping.get('team_column') and not mapping.get('team_constant'):
+        questions.append({'field':'team_constant', 'label':'交付团队', 'hint':'此文件未识别交付团队，请输入本次导入归属的交付团队。', 'required':requirement_ledger})
+    if not mapping.get('period_column') and not mapping.get('period_constant'):
+        questions.append({'field':'period_constant', 'label':'统计周期', 'hint':'请输入统一归集日期，例如 2026-06-01。', 'required':True, 'type':'date'})
+    if requirement_ledger and not mapping.get('status_column') and not mapping.get('status_constant'):
+        questions.append({'field':'status_constant', 'label':'状态口径', 'hint':'未识别状态列。请在下方选择本批数据的固定标准状态。', 'required':True})
+    if requirement_ledger and mapping.get('status_column') and not mapping.get('status_mappings'):
+        questions.append({'field':'status_mappings', 'label':'状态映射', 'hint':'请把源状态映射为标准状态后再确认导入。', 'required':True})
+    return questions
+
+def data_agent_requirement_ledger(columns):
+    names = {str(column).strip() for column in columns}
+    return bool(names & {'需求ID', '需求类型', '用户故事ID', '用户故事'})
+
+def data_agent_reference_options(columns, mapping, import_instructions=''):
+    """Offer governed choices while retaining free-text creation for new master data."""
+    try:
+        teams = [row['value'] for row in query("SELECT DISTINCT dimension_value AS value FROM metric_eav WHERE dimension_type='team' ORDER BY 1") if row.get('value')]
+        projects = [row['value'] for row in query("SELECT DISTINCT dimension_value AS value FROM metric_eav WHERE dimension_type='project' ORDER BY 1") if row.get('value')]
+    except (subprocess.CalledProcessError, KeyError):
+        teams, projects = [], []
+    try:
+        teams.extend(row['value'] for row in query("SELECT DISTINCT source_team AS value FROM metric_import_eav WHERE source_team IS NOT NULL AND source_team<>'' ORDER BY 1") if row.get('value'))
+        projects.extend(row['value'] for row in query("SELECT DISTINCT source_project AS value FROM metric_import_eav WHERE source_project IS NOT NULL AND source_project<>'' ORDER BY 1") if row.get('value'))
+        imported_metrics = [row['value'] for row in query("SELECT DISTINCT metric_key AS value FROM metric_import_eav ORDER BY 1") if row.get('value')]
+    except (subprocess.CalledProcessError, KeyError):
+        imported_metrics = []
+    metric_keys = {str(item.get('metric_key') or '') for item in METRIC_ENCYCLOPEDIA}
+    metric_keys.update({'planned_requirement_count', 'planned_business_requirement_count', 'planned_technical_requirement_count',
+                        'planned_requirement_effort_hours', 'custom_imported_metric'})
+    metric_keys.update(imported_metrics)
+    lowered = (' '.join(str(column) for column in columns) + ' ' + str(import_instructions)).lower()
+    recommended = []
+    if data_agent_requirement_ledger(columns) or '需求' in lowered:
+        recommended.extend(['planned_requirement_effort_hours', 'planned_requirement_count', 'planned_business_requirement_count', 'planned_technical_requirement_count'])
+    if any(token in lowered for token in ('工时', 'hours', 'effort')):
+        recommended.append('planned_requirement_effort_hours')
+    if mapping.get('metric_key_constant') and mapping['metric_key_constant'] != 'custom_imported_metric':
+        recommended.insert(0, mapping['metric_key_constant'])
+    metric_options = [{'key':key, 'name':DATA_AGENT_METRIC_LABELS[key]} for key in sorted(metric_keys) if key in DATA_AGENT_METRIC_LABELS]
+    return {'teams':sorted(set(teams))[:400], 'projects':sorted(set(projects))[:400], 'metric_keys':sorted(metric_keys), 'metric_options':metric_options,
+            'recommended_metric_keys':list(dict.fromkeys(recommended))[:6]}
+
+def data_agent_metric_label(metric_key, mapping=None):
+    """Keep generated metric codes internal when supplemental facts are presented."""
+    if isinstance(mapping, str):
+        try:
+            mapping = json.loads(mapping)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            mapping = {}
+    if isinstance(mapping, dict):
+        for rule in mapping.get('metric_mappings') or []:
+            if isinstance(rule, dict) and rule.get('metric_key') == metric_key and rule.get('metric_name'):
+                return str(rule['metric_name'])
+    return DATA_AGENT_METRIC_LABELS.get(metric_key, '自定义导入指标')
+
+def data_agent_analysis_trace(columns, mapping, questions, valid_rows, rejected_rows, mode='algorithm'):
+    mapped = [('周期/日期', mapping.get('period_column') or mapping.get('period_constant')),
+              ('交付团队', mapping.get('team_column') or mapping.get('team_constant')),
+              ('项目集', mapping.get('project_column') or mapping.get('project_constant')),
+              ('状态', mapping.get('status_column') or mapping.get('status_constant')),
+              ('指标名称', mapping.get('metric_key_column') or mapping.get('metric_key_constant')),
+              ('指标值', mapping.get('metric_value_column'))]
+    resolved = '；'.join(f'{label} -> {value}' for label, value in mapped if value) or '尚未形成可用字段映射'
+    metric_rules = mapping.get('metric_mappings') or []
+    condition_count = sum(len(item.get('filters') or []) for item in metric_rules if isinstance(item, dict))
+    rule_summary = f'；{len(metric_rules)} 条指标规则，{condition_count} 条适用条件（每条规则内按全部满足执行）'
+    missing = '、'.join(item['label'] for item in questions) or '未发现需要补充的关键治理口径'
+    return [
+        {'id':'parse', 'title':'解析源文件', 'detail':f'识别 {len(columns)} 个字段，读取 {valid_rows + rejected_rows} 条有效源记录。'},
+        {'id':'mapping', 'title':'推断字段与指标映射', 'detail':resolved + rule_summary},
+        {'id':'model', 'title':'校验映射建议', 'detail':'所选模型已在受控字段白名单内给出建议。' if mode == 'model' else '当前使用规则与字段语义完成映射建议。'},
+        {'id':'gaps', 'title':'识别缺失治理口径', 'detail':missing},
+        {'id':'preview', 'title':'生成 EAV 预览', 'detail':f'可导入 {valid_rows} 条，拒绝 {rejected_rows} 条；确认前不会写入数据库。'},
+    ]
+
+def data_agent_schema_interview(columns, rows, mapping):
+    numeric_columns = []
+    for column in columns:
+        values = []
+        for row in rows[:80]:
+            try: values.append(float(str(row.get(column) or '').replace(',', '')))
+            except (TypeError, ValueError): pass
+        if len(values) >= min(3, max(1, len(rows))): numeric_columns.append(column)
+    interview = []
+    if numeric_columns:
+        interview.append({'id':'metrics', 'title':'指标列与聚合方式', 'detail':f'检测到数值候选列：{ "、".join(numeric_columns[:8]) }。请在下方为每个需要导入的指标选择来源列和聚合方式（求和、平均、计数、最小、最大或最新值）。'})
+    else:
+        interview.append({'id':'metrics', 'title':'指标列与聚合方式', 'detail':'未可靠识别数值列。请选取一个字段作为指标值，或新增“计数”指标以按记录数统计。'})
+    if not mapping.get('period_column') and not mapping.get('period_constant'):
+        interview.append({'id':'time', 'title':'时间口径', 'detail':'未识别日期字段。请提供统一统计周期，或指定可作为日期的源列。'})
+    else:
+        interview.append({'id':'time', 'title':'时间口径', 'detail':f"当前建议使用：{mapping.get('period_column') or mapping.get('period_constant')}；请确认其代表发生、计划、完成还是快照日期。"})
+    if not mapping.get('team_column') and not mapping.get('team_constant'):
+        interview.append({'id':'team', 'title':'交付团队归属', 'detail':'未识别交付团队字段。请从已有团队选择或输入本批次的新团队。'})
+    if not mapping.get('project_column') and not mapping.get('project_constant'):
+        interview.append({'id':'project', 'title':'项目集归属', 'detail':'未识别项目集字段。请从已有项目集选择或输入本批次的新项目集。'})
+    return interview
 
 def presentation_masking_enabled():
     """Return the current browser's display-only masking preference."""
@@ -619,7 +974,20 @@ def selection():
     dimension = request.args.get("dimension", "all")
     grain = grain if grain in GRAINS else "month"
     dimension = dimension if dimension in DIMENSIONS else "all"
-    members = query(f"SELECT DISTINCT dimension_value AS value FROM metric_eav WHERE dimension_type = {sql_lit(dimension)} ORDER BY 1")
+    # Supplemental facts are intentionally stored outside metric_eav, but their
+    # organization members must still be discoverable from the delivery dashboard.
+    if dimension == 'team':
+        members = query("""SELECT value FROM (
+            SELECT DISTINCT dimension_value AS value FROM metric_eav WHERE dimension_type='team'
+            UNION SELECT DISTINCT source_team AS value FROM metric_import_eav WHERE coalesce(source_team,'')<>''
+        ) members ORDER BY value""")
+    elif dimension == 'project':
+        members = query("""SELECT value FROM (
+            SELECT DISTINCT dimension_value AS value FROM metric_eav WHERE dimension_type='project'
+            UNION SELECT DISTINCT source_project AS value FROM metric_import_eav WHERE coalesce(source_project,'')<>''
+        ) members ORDER BY value""")
+    else:
+        members = query(f"SELECT DISTINCT dimension_value AS value FROM metric_eav WHERE dimension_type = {sql_lit(dimension)} ORDER BY 1")
     valid_members = {row["value"] for row in members}
     value = request.args.get("value", "")
     default = "全部" if dimension == "all" else ""
@@ -1589,6 +1957,120 @@ def knowledge_asset_data():
 def ai_admin():
     return render_template('ai_admin.html')
 
+def ensure_data_agent_tables():
+    query("""CREATE TABLE IF NOT EXISTS metric_import_batches (
+        batch_id text PRIMARY KEY, source_filename text NOT NULL, row_count integer NOT NULL,
+        mapping jsonb NOT NULL, analysis_mode text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+        confirmed_at timestamptz, imported_count integer NOT NULL DEFAULT 0, source_fingerprint text
+    );
+    ALTER TABLE metric_import_batches ADD COLUMN IF NOT EXISTS source_fingerprint text;
+    CREATE UNIQUE INDEX IF NOT EXISTS metric_import_batches_source_fingerprint_uidx
+      ON metric_import_batches (source_fingerprint) WHERE source_fingerprint IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS metric_import_eav (
+        source_batch_id text NOT NULL REFERENCES metric_import_batches(batch_id), source_row integer NOT NULL,
+        time_grain text NOT NULL, period_start date NOT NULL, period_label text NOT NULL,
+        dimension_type text NOT NULL, dimension_value text NOT NULL, metric_key text NOT NULL,
+        metric_value numeric NOT NULL, source_team text, source_project text, source_status text, normalized_status text, imported_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (source_batch_id, source_row, time_grain, dimension_type, dimension_value, metric_key)
+    );
+    ALTER TABLE metric_import_eav ADD COLUMN IF NOT EXISTS source_status text;
+    ALTER TABLE metric_import_eav ADD COLUMN IF NOT EXISTS normalized_status text;
+    CREATE INDEX IF NOT EXISTS metric_import_eav_lookup_idx ON metric_import_eav (time_grain, period_start, dimension_type, dimension_value, metric_key);""")
+
+def data_agent_batch(batch_id):
+    data_agent_cleanup_batches()
+    with DATA_AGENT_BATCH_LOCK:
+        batch = DATA_AGENT_BATCHES.get(batch_id)
+    if not batch:
+        raise ValueError('导入预览已过期，请重新上传文件。原始上传数据仅在内存中保留 30 分钟。')
+    return batch
+
+@app.post('/api/admin/data-agent/analyze')
+def data_agent_analyze():
+    file = request.files.get('file')
+    if not file:
+        return jsonify({'error':'请选择 Excel 或 CSV 文件。'}), 400
+    try:
+        filename, columns, rows = data_agent_read_frame(file)
+        import_instructions = str(request.form.get('import_instructions') or '').strip()[:1200]
+        mapping, result = data_agent_mapping_suggestion(columns, rows, import_instructions)
+        preview, rejected = data_agent_transform_rows(rows, mapping)
+        batch_id = 'data_agent_' + uuid.uuid4().hex
+        batch = {'created_at':time.time(), 'filename':filename, 'columns':columns, 'rows':rows,
+                 'mapping':mapping, 'import_instructions':import_instructions, 'requirement_ledger':data_agent_requirement_ledger(columns),
+                 'analysis_mode':'model' if result.get('mode') == 'llm' else 'algorithm',
+                 'analysis_label':f"所选模型映射 · {model_settings().get('model','当前模型')}" if result.get('mode') == 'llm' else '规则与算法映射',
+                 'warning':result.get('warning','')}
+        with DATA_AGENT_BATCH_LOCK:
+            DATA_AGENT_BATCHES[batch_id] = batch
+        summary = {'source_rows':len(rows), 'valid_rows':len(preview), 'rejected_rows':len(rejected), 'rejected':rejected[:20]}
+        questions = data_agent_missing_questions(mapping, batch['requirement_ledger'])
+        return jsonify({'batch_id':batch_id, 'filename':filename, 'columns':columns, 'mapping':mapping,
+                        'analysis_mode':batch['analysis_mode'], 'analysis_label':batch['analysis_label'], 'warning':batch['warning'],
+                        'questions':questions, 'status_values':data_agent_status_values(rows, columns), 'status_labels':DATA_AGENT_STATUS_LABELS,
+                        'reference_options':data_agent_reference_options(columns, mapping, import_instructions),
+                        'preview':preview[:100], 'summary':summary,
+                        'interview':data_agent_schema_interview(columns, rows, mapping),
+                        'trace':data_agent_analysis_trace(columns, mapping, questions, len(preview), len(rejected), batch['analysis_mode'])})
+    except ValueError as error:
+        return jsonify({'error':str(error)}), 400
+    except Exception as error:
+        app.logger.exception('data agent analysis failed')
+        return jsonify({'error':f'数据智能体分析失败：{str(error)[:160]}'}), 500
+
+@app.post('/api/admin/data-agent/preview')
+def data_agent_preview():
+    payload = request.get_json(silent=True) or {}
+    try:
+        batch = data_agent_batch(str(payload.get('batch_id') or '').strip())
+        mapping = data_agent_apply_status_defaults(data_agent_sanitize_mapping(payload.get('mapping'), batch['columns']), batch['rows'])
+        preview, rejected = data_agent_transform_rows(batch['rows'], mapping)
+        batch['mapping'] = mapping
+        questions = data_agent_missing_questions(mapping, batch.get('requirement_ledger', False))
+        summary = {'source_rows':len(batch['rows']), 'valid_rows':len(preview), 'rejected_rows':len(rejected), 'rejected':rejected[:20]}
+        return jsonify({'mapping':mapping, 'questions':questions, 'status_values':data_agent_status_values(batch['rows'], batch['columns']), 'status_labels':DATA_AGENT_STATUS_LABELS,
+                        'reference_options':data_agent_reference_options(batch['columns'], mapping, batch.get('import_instructions', '')), 'preview':preview[:100], 'summary':summary,
+                        'interview':data_agent_schema_interview(batch['columns'], batch['rows'], mapping),
+                        'trace':data_agent_analysis_trace(batch['columns'], mapping, questions, len(preview), len(rejected), batch.get('analysis_mode', 'algorithm'))})
+    except ValueError as error:
+        return jsonify({'error':str(error)}), 400
+
+@app.post('/api/admin/data-agent/confirm')
+def data_agent_confirm():
+    payload = request.get_json(silent=True) or {}
+    try:
+        batch_id = str(payload.get('batch_id') or '').strip()
+        batch = data_agent_batch(batch_id)
+        mapping = data_agent_sanitize_mapping(payload.get('mapping', batch['mapping']), batch['columns'])
+        unanswered = [item['label'] for item in data_agent_missing_questions(mapping, batch.get('requirement_ledger', False)) if item.get('required')]
+        if unanswered:
+            raise ValueError('需求台账导入前请补充：' + '、'.join(unanswered) + '。')
+        rows, rejected = data_agent_transform_rows(batch['rows'], mapping)
+        ensure_data_agent_tables()
+        source = sql_lit(batch_id)
+        fingerprint = data_agent_import_fingerprint(batch, mapping)
+        existing = query(f"SELECT batch_id,imported_count FROM metric_import_batches WHERE source_fingerprint={sql_lit(fingerprint)} LIMIT 1")
+        if existing:
+            prior = existing[0]
+            return jsonify({'error':f"检测到相同源数据与映射已导入（批次 {prior.get('batch_id')}，{prior.get('imported_count', 0)} 条事实）。为避免重复写入，本次未执行导入。", 'duplicate_batch_id':prior.get('batch_id'), 'duplicate':True}), 409
+        query(f"""INSERT INTO metric_import_batches (batch_id,source_filename,row_count,mapping,analysis_mode,source_fingerprint)
+          VALUES ({source},{sql_lit(batch['filename'])},{len(batch['rows'])},{sql_lit(json.dumps(mapping, ensure_ascii=False))}::jsonb,{sql_lit(batch['analysis_mode'])},{sql_lit(fingerprint)});
+          INSERT INTO metric_import_eav (source_batch_id,source_row,time_grain,period_start,period_label,dimension_type,dimension_value,metric_key,metric_value,source_team,source_project,source_status,normalized_status)
+          VALUES {','.join(f"({source},{row['source_row']},{sql_lit(row['time_grain'])},{sql_lit(row['period_start'])},{sql_lit(row['period_label'])},{sql_lit(row['dimension_type'])},{sql_lit(row['dimension_value'])},{sql_lit(row['metric_key'])},{row['metric_value']},{sql_lit(row['team']) if row['team'] else 'NULL'},{sql_lit(row['project']) if row['project'] else 'NULL'},{sql_lit(row['source_status']) if row['source_status'] else 'NULL'},{sql_lit(row['normalized_status'])})" for row in rows)};
+          UPDATE metric_import_batches SET confirmed_at=now(),imported_count={len(rows)} WHERE batch_id={source};""")
+        with DATA_AGENT_BATCH_LOCK:
+            DATA_AGENT_BATCHES.pop(batch_id, None)
+        teams = sorted({str(row.get('team') or '').strip() for row in rows if str(row.get('team') or '').strip()})
+        projects = sorted({str(row.get('project') or '').strip() for row in rows if str(row.get('project') or '').strip()})
+        grains = sorted({str(row.get('time_grain') or '').strip() for row in rows if str(row.get('time_grain') or '').strip()})
+        return jsonify({'message':f'已确认导入 {len(rows)} 条补充 EAV 事实。Jira 自动指标未被覆盖。', 'imported_count':len(rows), 'rejected_count':len(rejected), 'batch_id':batch_id,
+                        'locator':{'team':teams[0] if len(teams) == 1 else '', 'project':projects[0] if len(projects) == 1 else '', 'grain':grains[0] if len(grains) == 1 else 'month'}})
+    except ValueError as error:
+        return jsonify({'error':str(error)}), 400
+    except Exception as error:
+        app.logger.exception('data agent confirmation failed')
+        return jsonify({'error':f'确认导入失败：{str(error)[:160]}'}), 500
+
 @app.get('/api/admin/llm-usage')
 def admin_llm_usage():
     summary=query("SELECT count(*) AS requests, coalesce(sum(total_tokens),0) AS tokens, coalesce(sum(latency_ms),0) AS latency_ms FROM llm_usage_logs WHERE created_at >= now()-interval '30 days'")[0]
@@ -1742,7 +2224,20 @@ def admin_cmmi_target():
 
 @app.get("/api/options")
 def options():
-    dimensions = {key: query(f"SELECT DISTINCT dimension_value AS value FROM metric_eav WHERE dimension_type = {sql_lit(key)} ORDER BY 1") for key in DIMENSIONS}
+    dimensions = {}
+    for key in DIMENSIONS:
+        if key == 'team':
+            dimensions[key] = query("""SELECT value FROM (
+                SELECT DISTINCT dimension_value AS value FROM metric_eav WHERE dimension_type='team'
+                UNION SELECT DISTINCT source_team AS value FROM metric_import_eav WHERE coalesce(source_team,'')<>''
+            ) members ORDER BY value""")
+        elif key == 'project':
+            dimensions[key] = query("""SELECT value FROM (
+                SELECT DISTINCT dimension_value AS value FROM metric_eav WHERE dimension_type='project'
+                UNION SELECT DISTINCT source_project AS value FROM metric_import_eav WHERE coalesce(source_project,'')<>''
+            ) members ORDER BY value""")
+        else:
+            dimensions[key] = query(f"SELECT DISTINCT dimension_value AS value FROM metric_eav WHERE dimension_type = {sql_lit(key)} ORDER BY 1")
     statuses = query("SELECT jsonb_array_elements_text(setting_value) AS value FROM metric_settings WHERE setting_key = 'completed_statuses'")
     return jsonify({"grains": [{"value": k, "label": v} for k, v in GRAINS.items()], "dimensions": [{"value": k, "label": v} for k, v in DIMENSIONS.items()], "members": dimensions,
                     "organization_relations":organization_dimension_options(), "completed_statuses": [row["value"] for row in statuses]})
@@ -1772,6 +2267,61 @@ def metrics():
     totals["throughput_per_100_points"] = round(100 * float(totals["completed_delivery"]) / points, 2) if points else None
     totals["defects_per_100_points"] = round(100 * float(totals["completed_defects"]) / points, 2) if points else None
     return jsonify({"grain": grain, "dimension": dimension, "value": value, "periods": rows, "summary": totals})
+
+@app.get('/api/imported-metrics')
+def imported_metrics():
+    """Return user-confirmed supplemental facts without blending them into Jira KPIs."""
+    grain, dimension, value, _ = selection()
+    if not value:
+        return jsonify({'grain':grain, 'dimension':dimension, 'value':'', 'facts':[], 'summary':{}})
+    where = [f"facts.time_grain={sql_lit(grain)}"]
+    if dimension == 'team':
+        where.append(f"(facts.source_team={sql_lit(value)} OR (coalesce(facts.source_team,'')='' AND facts.dimension_type='team' AND facts.dimension_value={sql_lit(value)}))")
+    elif dimension == 'project':
+        where.append(f"(facts.source_project={sql_lit(value)} OR (coalesce(facts.source_project,'')='' AND facts.dimension_type='project' AND facts.dimension_value={sql_lit(value)}))")
+    metric = str(request.args.get('metric') or '').strip()
+    if metric:
+        where.append(f"facts.metric_key={sql_lit(metric)}")
+    rows = query(f"""SELECT facts.period_label, facts.period_start, facts.metric_key, facts.metric_value, facts.source_status, facts.normalized_status,
+              coalesce(nullif(facts.source_project,''), '未指定项目集') AS source_project,
+              coalesce(nullif(facts.source_team,''), '未指定交付团队') AS source_team,
+              facts.source_batch_id, batches.source_filename, batches.confirmed_at, batches.mapping AS source_mapping
+          FROM metric_import_eav facts
+          JOIN metric_import_batches batches ON batches.batch_id=facts.source_batch_id
+          WHERE {' AND '.join(where)}
+          ORDER BY facts.period_start DESC, facts.metric_key, facts.source_batch_id
+          LIMIT 240""")
+    for row in rows:
+        row['metric_name'] = data_agent_metric_label(row.get('metric_key'), row.get('source_mapping'))
+        row.pop('source_mapping', None)
+    return jsonify({'grain':grain, 'dimension':dimension, 'value':value, 'facts':rows,
+                    'summary':{'fact_count':len(rows), 'batch_count':len({row['source_batch_id'] for row in rows})},
+                    'notice':'补充导入 EAV 仅用于呈现用户确认的外部事实；不会参与 Jira 百人天吞吐量或百人天缺陷率的计算。'})
+
+@app.post('/api/imported-metrics/promote')
+def promote_imported_metrics():
+    payload = request.get_json(silent=True) or {}
+    requested = payload.get('promotions') if isinstance(payload.get('promotions'), list) else []
+    allowed = {'delivery_completed_count', 'delivery_completed_story_points', 'defect_completed_count'}
+    promotions = []
+    for item in requested[:60]:
+        item = item if isinstance(item, dict) else {}
+        batch_id, source_key, target_key = (str(item.get(key) or '').strip() for key in ('source_batch_id','source_metric_key','target_metric_key'))
+        if batch_id and source_key and target_key in allowed:
+            promotions.append((batch_id, source_key, target_key))
+    if not promotions:
+        return jsonify({'error':'请至少选择一个指标，并指定其正式交付口径。'}), 400
+    values = ','.join(f"({sql_lit(batch_id)},{sql_lit(source_key)},{sql_lit(target_key)})" for batch_id, source_key, target_key in promotions)
+    eligible = query(f"""SELECT count(*) AS count FROM metric_import_eav facts JOIN (VALUES {values}) AS selected(batch_id,source_key,target_key)
+      ON facts.source_batch_id=selected.batch_id AND facts.metric_key=selected.source_key
+      WHERE facts.normalized_status IN ('completed','closed')""")[0]
+    if int(eligible.get('count') or 0) == 0:
+        return jsonify({'error':'所选指标没有状态为“已完成”或“已关闭”的事实，不能发布到正式交付 EAV。'}), 400
+    query(f"""INSERT INTO metric_import_promotions (source_batch_id,source_metric_key,target_metric_key)
+      VALUES {values} ON CONFLICT (source_batch_id,source_metric_key)
+      DO UPDATE SET target_metric_key=EXCLUDED.target_metric_key,approved_at=now(),approved_by='dashboard_reviewer';
+      SELECT refresh_metric_eav(); SELECT apply_metric_import_promotions(); SELECT refresh_sa_metric_eav();""")
+    return jsonify({'message':f'已审核发布 {len(promotions)} 条指标映射；符合完成口径的补充事实已进入正式 EAV，并已重算交付指标。', 'published_mappings':len(promotions), 'eligible_facts':int(eligible.get('count') or 0)})
 
 @app.get('/api/metric-encyclopedia')
 def metric_encyclopedia_data():
@@ -2928,6 +3478,7 @@ def update_completed_statuses():
     payload = json.dumps(statuses, ensure_ascii=False)
     query(f"UPDATE metric_settings SET setting_value = {sql_lit(payload)}::jsonb, updated_at = now() WHERE setting_key = 'completed_statuses'")
     query("SELECT refresh_metric_eav()")
+    query("SELECT apply_metric_import_promotions()")
     query("SELECT refresh_sa_metric_eav()")
     return jsonify({"completed_statuses": statuses})
 

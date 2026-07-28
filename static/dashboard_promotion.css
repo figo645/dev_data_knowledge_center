@@ -1,0 +1,11 @@
+.imported-actions{display:flex;align-items:center;gap:8px}
+.imported-actions button{padding:7px 9px;font-size:12px}
+.promotion-dialog{width:min(720px,calc(100% - 32px))}
+.promotion-dialog p{margin:10px 0;color:var(--muted);font-size:13px}
+.promotion-rows{display:grid;gap:8px;max-height:48dvh;overflow:auto}
+.promotion-rows label{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:10px;border:1px solid var(--line);border-radius:5px;background:var(--paper)}
+.promotion-rows span{display:grid;gap:2px;min-width:0}
+.promotion-rows strong{font-size:13px}
+.promotion-rows small{overflow:hidden;color:var(--muted);font-size:11px;text-overflow:ellipsis;white-space:nowrap}
+.promotion-rows select{min-width:180px}
+@media(max-width:480px){.imported-actions{align-items:flex-end;flex-direction:column}.promotion-rows label{align-items:stretch;flex-direction:column}.promotion-rows select{width:100%}}

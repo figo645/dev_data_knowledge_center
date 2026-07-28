@@ -1,5 +1,6 @@
 """BDD acceptance contracts for the application shell and page loading boundaries."""
 from pathlib import Path
+import io
 import sys
 
 import pytest
@@ -1035,3 +1036,260 @@ def test_given_a_knowledge_refresh_request_when_started_then_it_is_a_persistent_
     for template in ('ops_tickets.html', 'devops_tickets.html'):
         body = (ROOT / 'templates' / template).read_text()
         assert 'data-knowledge-refresh-status' in body and 'knowledge_refresh.js' in body
+
+
+def test_given_an_unstructured_metric_file_when_the_data_agent_maps_and_previews_it_then_only_a_constrained_eav_plan_can_be_confirmed(monkeypatch):
+    source = (ROOT / 'static' / 'ai_admin.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+    llm = (ROOT / 'llm_insights.py').read_text()
+    calls = []
+
+    monkeypatch.setattr(web_app, 'analyze', lambda _context: {'mode':'fallback', 'text':'规则映射', 'warning':'模型关闭'})
+    monkeypatch.setattr(web_app, 'query', lambda sql: calls.append(sql) or [])
+    web_app.DATA_AGENT_BATCHES.clear()
+
+    response = web_app.app.test_client().post('/api/admin/data-agent/analyze', data={
+        'file': (io.BytesIO('月份,交付团队,指标,数值\n2026-04,团队 A,release_lead_time,12.5\n无效,团队 B,release_lead_time,9\n2026-05,团队 C,release_lead_time,NaN'.encode()), 'external_metrics.csv')
+    }, content_type='multipart/form-data')
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert payload['analysis_mode'] == 'algorithm'
+    assert payload['mapping']['period_column'] == '月份'
+    assert payload['mapping']['metric_value_column'] == '数值'
+    assert payload['summary']['valid_rows'] == 1 and payload['summary']['rejected_rows'] == 2
+
+    preview = web_app.app.test_client().post('/api/admin/data-agent/preview', json={'batch_id':payload['batch_id'], 'mapping':{
+        'period_column':'月份', 'team_column':'交付团队', 'metric_key_column':'指标', 'metric_value_column':'数值',
+        'dimension_type':'team', 'time_grain':'month', 'unexpected':'window.alert(1)'
+    }})
+    assert preview.status_code == 200 and 'unexpected' not in preview.get_json()['mapping']
+
+    confirmed = web_app.app.test_client().post('/api/admin/data-agent/confirm', json={'batch_id':payload['batch_id'], 'mapping':preview.get_json()['mapping']})
+    assert confirmed.status_code == 200 and confirmed.get_json()['imported_count'] == 1
+    assert any('metric_import_eav' in statement for statement in calls)
+    assert '@app.post(\'/api/admin/data-agent/analyze\')' in backend
+    assert 'DATA_AGENT_BATCH_TTL_SECONDS' in backend and '不执行模型生成的任意脚本' in source
+    assert "context.get('assessment_kind') == 'data_import_mapping'" in llm and 'data_import_mapping' in llm
+
+
+def test_given_a_requirement_ledger_when_stella_imports_it_then_missing_governance_scope_is_asked_and_required_before_confirmation(monkeypatch):
+    source = (ROOT / 'static' / 'stella_research.js').read_text()
+    template = (ROOT / 'templates' / 'stella_research.html').read_text()
+    calls = []
+    monkeypatch.setattr(web_app, 'analyze', lambda _context: {'mode':'fallback', 'text':'规则映射', 'warning':'模型关闭'})
+    monkeypatch.setattr(web_app, 'query', lambda sql: calls.append(sql) or [])
+    web_app.DATA_AGENT_BATCHES.clear()
+
+    response = web_app.app.test_client().post('/api/admin/data-agent/analyze', data={
+        'import_instructions':'这是新项目的需求盘点，请导入需求治理补充 EAV。',
+        'file': (io.BytesIO('需求ID,需求类型,计划开始时间,预估工时\nUS001,业务需求,2026-06-09,3.5'.encode()), 'requirements.csv')
+    }, content_type='multipart/form-data')
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    required = {item['field'] for item in payload['questions'] if item['required']}
+    assert {'project_constant', 'team_constant'} <= required
+    assert 'metric_key_constant' not in {item['field'] for item in payload['questions']}
+    assert 'planned_requirement_effort_hours' in payload['reference_options']['recommended_metric_keys']
+    assert [item['id'] for item in payload['trace']] == ['parse', 'mapping', 'model', 'gaps', 'preview']
+    rejected = web_app.app.test_client().post('/api/admin/data-agent/confirm', json={'batch_id':payload['batch_id'], 'mapping':payload['mapping']})
+    assert rejected.status_code == 400 and '项目集' in rejected.get_json()['error']
+
+    mapping = {**payload['mapping'], 'project_constant':'星图智研', 'team_constant':'产品与研发团队', 'status_constant':'not_started', 'metric_key_constant':'planned_requirement_effort_hours'}
+    preview = web_app.app.test_client().post('/api/admin/data-agent/preview', json={'batch_id':payload['batch_id'], 'mapping':mapping})
+    assert preview.status_code == 200 and not preview.get_json()['questions']
+    confirmed = web_app.app.test_client().post('/api/admin/data-agent/confirm', json={'batch_id':payload['batch_id'], 'mapping':preview.get_json()['mapping']})
+    assert confirmed.status_code == 200 and any('metric_import_eav' in statement for statement in calls)
+    assert 'data-workspace-mode="import"' in template and 'research-import-form' in template
+    assert 'research-import-picker' in template and 'openImportDialog' in source and 'research-import-questions' in source
+    assert "dataTransfer?.files?.[0]" in source and "setWorkspace('import')" in source
+    assert 'research-import-analyze" type="submit"' in template and '>↑</button>' in template
+    assert 'importChoiceInput' in source and 'recommended_metric_keys' in source
+    assert 'renderImportTrace' in source and '解析依据' in source
+
+
+def test_given_multiple_numeric_columns_when_the_data_agent_plans_aggregations_then_it_builds_one_eav_fact_per_metric_rule():
+    columns = ['日期', '团队', '投入工时', '满意度']
+    rows = [
+        {'_source_row':2, '日期':'2026-06-02', '团队':'团队 A', '投入工时':'2', '满意度':'4'},
+        {'_source_row':3, '日期':'2026-06-11', '团队':'团队 A', '投入工时':'3', '满意度':'2'},
+    ]
+    mapping = web_app.data_agent_sanitize_mapping({
+        'period_column':'日期', 'team_column':'团队', 'dimension_type':'team', 'time_grain':'month',
+        'metric_mappings':[
+            {'metric_key':'planned_effort_hours', 'value_column':'投入工时', 'aggregation':'sum'},
+            {'metric_key':'satisfaction_score', 'value_column':'满意度', 'aggregation':'average'},
+        ],
+    }, columns)
+    facts, rejected = web_app.data_agent_transform_rows(rows, mapping)
+    values = {item['metric_key']:item['metric_value'] for item in facts}
+    assert not rejected and values == {'planned_effort_hours':5.0, 'satisfaction_score':3.0}
+    assert 'metric_mappings 可选' in (ROOT / 'llm_insights.py').read_text()
+    assert 'filters 可选' in (ROOT / 'llm_insights.py').read_text()
+    source = (ROOT / 'static' / 'stella_research.js').read_text()
+    assert '仅在以下条件全部满足时导入此字段' in source and 'metric-filter-add' in source and 'filters:[' in source
+    assert 'class="metric-filter-add secondary"' not in source and 'class="metric-mapping-add"' in source
+    assert 'aria-label="添加条件" title="添加条件">+</button>' in source
+    assert 'metric-mapping-remove" aria-label="移除此字段映射" title="移除此字段映射" disabled' not in source
+
+
+def test_given_conditional_metric_rules_when_each_rule_has_multiple_conditions_then_only_eligible_rows_are_imported():
+    columns = ['日期', '类型', '状态', '用户故事点', '技术需求工时']
+    rows = [
+        {'_source_row':2, '日期':'2026-06-02', '类型':'用户故事', '状态':'已完成', '用户故事点':'8', '技术需求工时':''},
+        {'_source_row':3, '日期':'2026-06-03', '类型':'用户故事', '状态':'进行中', '用户故事点':'13', '技术需求工时':''},
+        {'_source_row':4, '日期':'2026-06-04', '类型':'技术需求', '状态':'已完成', '用户故事点':'', '技术需求工时':'5'},
+        {'_source_row':5, '日期':'2026-06-05', '类型':'技术需求', '状态':'已完成', '用户故事点':'', '技术需求工时':'7'},
+    ]
+    mapping = web_app.data_agent_sanitize_mapping({
+        'period_column':'日期', 'time_grain':'month', 'dimension_type':'all',
+        'metric_mappings':[
+            {'metric_key':'completed_user_story_points', 'value_column':'用户故事点', 'aggregation':'sum',
+             'filters':[{'column':'类型', 'operator':'equals', 'value':'用户故事'}, {'column':'状态', 'operator':'equals', 'value':'已完成'}]},
+            {'metric_key':'completed_technical_effort_hours', 'value_column':'技术需求工时', 'aggregation':'sum',
+             'filters':[{'column':'类型', 'operator':'equals', 'value':'技术需求'}, {'column':'状态', 'operator':'equals', 'value':'已完成'}]},
+        ],
+    }, columns)
+    facts, rejected = web_app.data_agent_transform_rows(rows, mapping)
+    values = {item['metric_key']:item['metric_value'] for item in facts}
+    assert not rejected
+    assert values == {'completed_user_story_points':8.0, 'completed_technical_effort_hours':12.0}
+    assert all(len(item['filters']) == 2 for item in mapping['metric_mappings'])
+
+
+def test_given_a_requirement_ledger_with_statuses_when_the_import_is_mapped_then_status_is_standardized_and_persisted_without_merging_lifecycle_states():
+    columns = ['需求ID', '日期', '状态', '预估工时']
+    rows = [
+        {'_source_row':2, '需求ID':'US-1', '日期':'2026-06-02', '状态':'已完成', '预估工时':'8'},
+        {'_source_row':3, '需求ID':'US-2', '日期':'2026-06-03', '状态':'进行中', '预估工时':'5'},
+    ]
+    mapping = web_app.data_agent_sanitize_mapping({
+        'period_column':'日期', 'status_column':'状态',
+        'status_mappings':[{'source_value':'已完成', 'normalized_status':'completed'}, {'source_value':'进行中', 'normalized_status':'in_progress'}],
+        'metric_mappings':[{'metric_name':'计划需求投入工时', 'value_column':'预估工时', 'aggregation':'sum'}],
+    }, columns)
+    facts, rejected = web_app.data_agent_transform_rows(rows, mapping)
+    assert not rejected
+    assert {(fact['source_status'], fact['normalized_status']) for fact in facts} == {('已完成', 'completed'), ('进行中', 'in_progress')}
+    assert not [item for item in web_app.data_agent_missing_questions(mapping, requirement_ledger=True) if item['field'].startswith('status_')]
+    missing = web_app.data_agent_sanitize_mapping({'period_column':'日期', 'metric_mappings':[{'metric_name':'计划需求投入工时', 'value_column':'预估工时'}]}, columns)
+    assert any(item['field'] == 'status_mappings' for item in web_app.data_agent_missing_questions(missing, requirement_ledger=True))
+    source = (ROOT / 'static' / 'stella_research.js').read_text()
+    assert '状态映射' in source and 'research-import-status_column' in source and 'normalized_status' in source
+
+
+def test_given_a_chinese_metric_name_when_a_field_mapping_is_submitted_then_the_internal_code_stays_hidden_and_stable():
+    columns = ['日期', '指标', '预估工时']
+    mapping = web_app.data_agent_sanitize_mapping({
+        'period_column':'日期', 'metric_key_column':'指标',
+        'metric_mappings':[{'metric_name':'计划需求投入工时', 'value_column':'预估工时', 'aggregation':'sum'}],
+    }, columns)
+    rule = mapping['metric_mappings'][0]
+    assert rule['metric_name'] == '计划需求投入工时'
+    assert rule['metric_key'] == 'planned_requirement_effort_hours'
+    assert rule['metric_key_column'] == ''
+    source = (ROOT / 'static' / 'stella_research.js').read_text()
+    assert '字段映射与导入条件' in source and 'metric_name' in source and '查看导入规则' in (ROOT / 'templates' / 'stella_research.html').read_text()
+
+
+def test_given_model_inferred_constants_without_visible_questions_when_the_import_is_confirmed_then_they_are_preserved_in_the_submission():
+    source = (ROOT / 'static' / 'stella_research.js').read_text()
+    assert "const savedMapping = importState?.mapping || {};" in source
+    assert "answer ? answer.value.trim() : (savedMapping[field] || '')" in source
+    assert "research-import-period-constant" in source
+    assert "import-fixed-dimension" in source
+    assert "ownershipField('team_column', 'team_constant', '交付团队')" in source
+
+
+def test_given_the_same_source_and_mapping_when_the_data_agent_confirms_again_then_the_duplicate_is_rejected(monkeypatch):
+    web_app.DATA_AGENT_BATCHES.clear()
+    web_app.DATA_AGENT_BATCHES['duplicate_batch'] = {
+        'created_at':web_app.time.time(), 'filename':'same.csv', 'columns':['日期', '数值'],
+        'rows':[{'_source_row':2, '日期':'2026-06-01', '数值':'8'}], 'analysis_mode':'algorithm',
+        'requirement_ledger':False, 'mapping':{},
+    }
+    calls = []
+    def duplicate_query(sql):
+        calls.append(sql)
+        if 'WHERE source_fingerprint=' in sql:
+            return [{'batch_id':'previous_batch', 'imported_count':'1'}]
+        return []
+    monkeypatch.setattr(web_app, 'query', duplicate_query)
+    response = web_app.app.test_client().post('/api/admin/data-agent/confirm', json={'batch_id':'duplicate_batch', 'mapping':{
+        'period_column':'日期', 'metric_mappings':[{'metric_name':'计划需求投入工时', 'value_column':'数值', 'aggregation':'sum'}],
+    }})
+    assert response.status_code == 409
+    assert response.get_json()['duplicate'] is True and response.get_json()['duplicate_batch_id'] == 'previous_batch'
+    assert not any('INSERT INTO metric_import_batches' in sql for sql in calls)
+    source = (ROOT / 'static' / 'stella_research.js').read_text()
+    template = (ROOT / 'templates' / 'stella_research.html').read_text()
+    assert 'showImportSuccess(payload)' in source and 'research-import-success' in template
+
+
+def test_given_a_confirmed_import_for_a_new_team_and_project_when_the_delivery_dashboard_loads_then_both_members_and_supplemental_facts_are_discoverable(monkeypatch):
+    calls = []
+    def imported_query(sql):
+        calls.append(sql)
+        if 'SELECT value FROM (' in sql and "source_team" in sql:
+            return [{'value':'新团队'}]
+        if 'SELECT value FROM (' in sql and "source_project" in sql:
+            return [{'value':'新项目'}]
+        if 'FROM metric_import_eav facts' in sql:
+            return [{'period_label':'2026-06', 'period_start':'2026-06-01', 'metric_key':'planned_requirement_count',
+                     'metric_value':'8', 'source_project':'新项目', 'source_team':'新团队',
+                     'source_batch_id':'data_agent_new', 'source_filename':'requirements.csv', 'confirmed_at':'2026-06-20'}]
+        return [{'value':'全部'}] if 'dimension_type' in sql else []
+    monkeypatch.setattr(web_app, 'query', imported_query)
+
+    options = web_app.app.test_client().get('/api/options').get_json()
+    response = web_app.app.test_client().get('/api/imported-metrics?grain=month&dimension=project&value=新项目')
+    payload = response.get_json()
+
+    assert '新团队' in [item['value'] for item in options['members']['team']]
+    assert '新项目' in [item['value'] for item in options['members']['project']]
+    assert response.status_code == 200
+    assert payload['facts'][0]['metric_name'] == '计划需求数量'
+    assert any('facts.source_project' in sql for sql in calls)
+
+
+def test_given_supplemental_imports_when_the_dashboard_renders_then_their_panel_is_explicitly_separate_from_jira_kpis_and_import_success_has_direct_locators():
+    backend = (ROOT / 'app.py').read_text()
+    dashboard = (ROOT / 'static' / 'dashboard.js').read_text()
+    template = (ROOT / 'templates' / 'dashboard.html').read_text()
+    research = (ROOT / 'static' / 'stella_research.js').read_text()
+    success_template = (ROOT / 'templates' / 'stella_research.html').read_text()
+
+    metrics_body = backend.split('@app.get("/api/metrics")', 1)[1].split("@app.get('/api/imported-metrics')", 1)[0]
+    assert 'metric_import_eav' not in metrics_body
+    assert "@app.get('/api/imported-metrics')" in backend
+    assert '补充导入指标' in template and 'imported-metric-rows' in template
+    assert 'Jira 月度交付明细' in template and 'jira-detail-note' in template
+    assert '/api/imported-metrics?${params}' in dashboard
+    assert 'requestedScope' in dashboard and 'updateLocation(params)' in dashboard
+    assert 'locator.project' in research and 'locator.team' in research
+    assert 'research-import-success-links' in success_template
+
+
+def test_given_completed_supplemental_facts_when_the_reviewer_approves_a_delivery_mapping_then_the_formal_eav_projection_is_refreshed_once_per_audited_mapping(monkeypatch):
+    calls = []
+    def promotion_query(sql):
+        calls.append(sql)
+        if 'SELECT count(*) AS count FROM metric_import_eav' in sql:
+            return [{'count':'2'}]
+        return []
+    monkeypatch.setattr(web_app, 'query', promotion_query)
+    response = web_app.app.test_client().post('/api/imported-metrics/promote', json={'promotions':[
+        {'source_batch_id':'batch_1','source_metric_key':'planned_count','target_metric_key':'delivery_completed_count'}
+    ]})
+    assert response.status_code == 200
+    assert response.get_json()['eligible_facts'] == 2
+    written = '\n'.join(calls)
+    assert 'metric_import_promotions' in written
+    assert 'SELECT refresh_metric_eav(); SELECT apply_metric_import_promotions(); SELECT refresh_sa_metric_eav();' in written
+    dashboard = (ROOT / 'static' / 'dashboard.js').read_text()
+    template = (ROOT / 'templates' / 'dashboard.html').read_text()
+    schema = (ROOT / 'schema.sql').read_text()
+    assert 'review-imported-metrics' in template and 'promotion-dialog' in template
+    assert 'openPromotionDialog' in dashboard and '/api/imported-metrics/promote' in dashboard
+    assert 'metric_import_promotions' in schema and 'apply_metric_import_promotions' in schema

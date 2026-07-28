@@ -257,6 +257,14 @@ def _report_evidence_brief(context):
 
 
 def _prompt(context):
+    if context.get('assessment_kind') == 'data_import_mapping':
+        return ("你是企业数据治理映射助手。根据列名与最多 12 行样本，为补充指标 EAV 导入提出映射建议。"
+                "只能输出严格 JSON 对象，格式为 {\"mapping\":{...}}；mapping 只允许 period_column、team_column、project_column、metric_key_column、metric_value_column、time_grain、dimension_type、metric_key_constant、team_constant、project_constant、period_constant、metric_mappings。"
+                "每个 *_column 必须完全等于给出的列名或为空字符串；time_grain 仅可为 month、week、quarter、year、sprint；dimension_type 仅可为 all、team、project。"
+                "metric_mappings 可选，必须是最多 12 项的数组；每项只允许 metric_key、metric_name、metric_key_column、value_column、aggregation、filters，aggregation 仅可为 sum、average、count、min、max、latest。metric_name 是面向用户的中文指标名称；metric_key 仅是内部代码。"
+                "filters 可选，最多 6 项；每项只允许 column、operator、value，operator 仅可为 equals、not_equals、contains、not_contains、not_empty、empty、in。filters 中的所有条件均必须满足才导入该指标；in 的 value 用英文逗号分隔。"
+                "不得输出 JavaScript、SQL、Markdown、解释或未列出的字段。无法确认时保留 deterministic_mapping 的值。"
+                + "\n导入上下文 JSON：" + json.dumps(context, ensure_ascii=False, sort_keys=True))
     if context.get('assessment_kind') == 'stella_report':
         template = str(context.get('report_template') or '治理报告')
         sections = context.get('report_sections') or []
@@ -329,7 +337,8 @@ def _prompt(context):
 def _audit_feature(context):
     return {'meeting_cmmi':'cmmi_pa_screening', 'knowledge_ingestion':'knowledge_ingestion',
             'knowledge_relationship_rebuild':'knowledge_relationship_rebuild', 'stella_research':'stella_research',
-            'retrospective_summary':'pmo_retrospective_summary', 'stella_report':'stella_report_generation'}.get(str(context.get('assessment_kind') or ''), 'chart_insight')
+            'retrospective_summary':'pmo_retrospective_summary', 'stella_report':'stella_report_generation',
+            'data_import_mapping':'data_import_mapping'}.get(str(context.get('assessment_kind') or ''), 'chart_insight')
 
 def analyze(context):
     config=_config(); key=config['api_key']; base=config['base_url']; model=config['model']

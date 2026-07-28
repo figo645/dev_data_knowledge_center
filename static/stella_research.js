@@ -45,8 +45,8 @@
     assessment: { prompt: '请对当前组织进行综合评估分析，结合交付效率、质量、团队横向分布和架构师综合排名给出可验证的观察。', topics: ['delivery', 'quality', 'comparison', 'sa_ranking', 'risk_actions'] },
     people: { prompt: '请查询当前周期的人员信息，包括人员归属、角色、账户覆盖和近期变动。若要查询某个人，请在问题中直接输入姓名。', topics: ['people'] },
   };
-  const welcome = () => '<article class="welcome"><p class="section-kicker">STARTER QUESTIONS</p><h2>你可以这样问</h2><p>点击任意问题立即得到图表和解读；也可以直接输入姓名、团队、项目集或时间范围继续追问。</p><div class="research-modes" aria-label="建议提问"><button type="button" class="research-mode" data-prompt-key="trend"><span class="mode-index">01</span><strong>最近的吞吐量和缺陷率趋势有什么变化？</strong><small>按连续周期展示双指标趋势与需要核验的信号。</small></button><button type="button" class="research-mode" data-prompt-key="comparison"><span class="mode-index">02</span><strong>当前周期各交付团队的表现如何分布？</strong><small>比较吞吐量、缺陷率和完成故事点。</small></button><button type="button" class="research-mode" data-prompt-key="glossary"><span class="mode-index">03</span><strong>百人天吞吐量和缺陷率分别是什么意思？</strong><small>查看定义、计算公式、使用场景和数据边界。</small></button><button type="button" class="research-mode" data-prompt-key="assessment"><span class="mode-index">04</span><strong>请对当前组织做一次综合交付效能评估。</strong><small>结合趋势、团队分布、架构师和治理信号。</small></button><button type="button" class="research-mode" data-prompt-key="people"><span class="mode-index">05</span><strong>我想查询某位人员的团队归属和近期变动。</strong><small>可将问题中的“某位人员”替换为实际姓名。</small></button></div></article>';
-  const bindSuggestions = () => messages.querySelectorAll('[data-prompt-key]').forEach((button) => button.addEventListener('click', () => { const suggestion = suggestionPrompts[button.dataset.promptKey]; if (!suggestion) return; state.mode = button.dataset.promptKey; question.value = suggestion.prompt; submit(); }));
+  const welcome = () => '<article class="welcome"><p class="section-kicker">STARTER QUESTIONS</p><h2>你可以这样问</h2><p>点击任意问题立即得到图表和解读；也可以直接输入姓名、团队、项目集或时间范围继续追问。</p><div class="research-modes" aria-label="建议提问"><button type="button" class="research-mode" data-prompt-key="trend"><span class="mode-index">01</span><strong>最近的吞吐量和缺陷率趋势有什么变化？</strong><small>按连续周期展示双指标趋势与需要核验的信号。</small></button><button type="button" class="research-mode" data-prompt-key="comparison"><span class="mode-index">02</span><strong>当前周期各交付团队的表现如何分布？</strong><small>比较吞吐量、缺陷率和完成故事点。</small></button><button type="button" class="research-mode" data-prompt-key="glossary"><span class="mode-index">03</span><strong>百人天吞吐量和缺陷率分别是什么意思？</strong><small>查看定义、计算公式、使用场景和数据边界。</small></button><button type="button" class="research-mode" data-prompt-key="assessment"><span class="mode-index">04</span><strong>请对当前组织做一次综合交付效能评估。</strong><small>结合趋势、团队分布、架构师和治理信号。</small></button><button type="button" class="research-mode" data-prompt-key="people"><span class="mode-index">05</span><strong>我想查询某位人员的团队归属和近期变动。</strong><small>可将问题中的“某位人员”替换为实际姓名。</small></button><button type="button" class="research-mode" data-prompt-key="data_import"><span class="mode-index">06</span><strong>导入新的项目需求或技术需求台账</strong><small>上传文件后，智能体追问缺失的项目、团队、时间与指标口径。</small></button></div></article>';
+  const bindSuggestions = () => messages.querySelectorAll('[data-prompt-key]').forEach((button) => button.addEventListener('click', () => { if (button.dataset.promptKey === 'data_import') { openImportDialog(); return; } const suggestion = suggestionPrompts[button.dataset.promptKey]; if (!suggestion) return; state.mode = button.dataset.promptKey; question.value = suggestion.prompt; submit(); }));
   const addMessage = (role, content, streaming = false) => {
     const article = document.createElement('article');
     article.className = `message ${role}${streaming ? ' streaming' : ''}`;
@@ -253,11 +253,136 @@
   }
   async function loadTaskOptions() { try { const response = await fetch('/api/stella-research/options'); const data = await response.json(); if (!response.ok) throw new Error(data.error || '无法读取范围选项'); state.taskOptions = data; fillTaskPeriods(); fillTaskScopeValues(); } catch (error) { byId('task-progress-label').textContent = error.message; } }
   function setWorkspace(mode) {
-    state.workspaceMode = mode; const task = mode === 'task'; byId('task-workspace').hidden = !task; byId('research-messages').hidden = task; byId('research-form').hidden = task; byId('workspace-kicker').textContent = task ? 'GOVERNANCE REPORT TASKS' : 'CONVERSATIONAL RESEARCH'; byId('research-title').textContent = task ? '生成可审计的治理报告' : (state.conversationId ? byId('research-title').textContent : '直接提问，持续追问'); document.querySelectorAll('[data-workspace-mode]').forEach((button) => { const active = button.dataset.workspaceMode === mode; button.classList.toggle('active', active); button.setAttribute('aria-selected', String(active)); }); if (task) { loadTaskOptions(); refreshTasks(); } else stopTaskPolling(); }
+    state.workspaceMode = mode; const qa = mode === 'qa'; const task = mode === 'task'; const importing = mode === 'import'; const activeConversation = state.conversations.find((item) => item.conversation_id === state.conversationId); byId('task-workspace').hidden = !task; byId('import-workspace').hidden = !importing; byId('research-messages').hidden = !qa; byId('research-form').hidden = !qa; byId('research-import-form').hidden = !importing; byId('workspace-kicker').textContent = task ? 'GOVERNANCE REPORT TASKS' : importing ? 'CONVERSATIONAL DATA IMPORT' : 'CONVERSATIONAL RESEARCH'; byId('research-title').textContent = task ? '生成可审计的治理报告' : importing ? '数据清洗与导入' : (activeConversation?.title || '直接提问，持续追问'); document.querySelectorAll('[data-workspace-mode]').forEach((button) => { const active = button.dataset.workspaceMode === mode; button.classList.toggle('active', active); button.setAttribute('aria-selected', String(active)); }); if (task) { loadTaskOptions(); refreshTasks(); } else stopTaskPolling(); }
   function setExecution(mode) { state.executionMode = mode; document.querySelectorAll('[data-execution-mode]').forEach((button) => button.classList.toggle('active', button.dataset.executionMode === mode)); byId('task-mode-label').textContent = mode === 'llm' ? '模型专家增强编制' : '规则化正式编制'; byId('task-model-note').textContent = mode === 'llm' ? '采用当前管理后台的默认模型，任务完成后保留受控事实与报告快照' : '不调用大模型，按固定章节、受控事实与规则生成正式报告'; }
   async function submitTask(event) {
     event.preventDefault(); if (state.busy) return; state.busy = true; byId('task-submit').disabled = true; byId('task-submit').textContent = '已提交';
     try { const response = await fetch('/api/stella-research/tasks', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ client_id:state.clientId, report_type:state.reportType, execution_mode:state.executionMode, scope:taskScope() }) }); const data = await response.json(); if (!response.ok) throw new Error(data.error || '无法创建报告任务'); state.activeTaskId = data.task_id; taskPhase(data); reportResult({status:'queued'}); startTaskPolling(); } catch (error) { byId('task-progress-label').textContent = error.message; } finally { state.busy = false; byId('task-submit').disabled = false; byId('task-submit').textContent = '编制正式报告'; }
+  }
+  const importFields = [['period_column','周期/日期列'], ['team_column','交付团队列'], ['project_column','项目集列']];
+  let importState = null;
+  let importTraceBox = null;
+  const importStatus = (value, stateName = '') => { const node = byId('research-import-status'); node.textContent = value; node.dataset.state = stateName; };
+  const importOptions = (columns, selected) => `<option value="">不映射</option>${columns.map((column) => `<option value="${escape(column)}" ${column === selected ? 'selected' : ''}>${escape(column)}</option>`).join('')}`;
+  const importDatalist = (id, values) => `<datalist id="${id}">${(values || []).map((value) => `<option value="${escape(value)}"></option>`).join('')}</datalist>`;
+  const importChoiceInput = (id, value, listId, values, placeholder) => `<input id="${id}" list="${listId}" value="${escape(value || '')}" placeholder="${escape(placeholder)}">${importDatalist(listId, values)}`;
+  const filterOperators = [['equals','等于'],['not_equals','不等于'],['contains','包含'],['not_contains','不包含'],['in','属于任一值'],['not_empty','非空'],['empty','为空']];
+  const standardStatuses = [['not_started','待开始'],['in_progress','进行中'],['completed','已完成'],['closed','已关闭'],['cancelled','已取消']];
+  const metricFilterRow = (filter, columns) => `<div class="metric-filter-row" data-import-filter><select data-field="column">${importOptions(columns, filter.column)}</select><select data-field="operator">${filterOperators.map(([value,label]) => `<option value="${value}" ${filter.operator === value ? 'selected' : ''}>${label}</option>`).join('')}</select><input data-field="value" value="${escape(filter.value || '')}" placeholder="条件值；多个值用逗号分隔"><button type="button" class="metric-filter-remove" aria-label="移除条件" title="移除条件">x</button></div>`;
+  const metricName = (item, metricOptions) => item.metric_name || metricOptions.find((option) => option.key === item.metric_key)?.name || '自定义导入指标';
+  const metricNameDatalist = (metricOptions) => `<datalist id="research-import-metric-options">${metricOptions.map((item) => `<option value="${escape(item.name)}"></option>`).join('')}</datalist>`;
+  const metricMappingRow = (item, index, columns, metricOptions) => `<section class="metric-mapping-row" data-import-metric><p class="metric-mapping-index">字段映射 ${index + 1}</p><div class="metric-mapping-fields"><label>导入指标<input data-field="metric_name" list="research-import-metric-options" value="${escape(metricName(item, metricOptions))}" placeholder="例如：计划需求投入工时"></label><label>取值字段<select data-field="value_column">${importOptions(columns, item.value_column)}</select></label><label>汇总方式<select data-field="aggregation">${[['sum','求和'],['average','平均值'],['count','计数'],['min','最小值'],['max','最大值'],['latest','最新值']].map(([value,label]) => `<option value="${value}" ${item.aggregation === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label><button type="button" class="metric-mapping-remove" aria-label="移除此字段映射" title="移除此字段映射">x</button></div><div class="metric-filter-plan"><div><strong>仅在以下条件全部满足时导入此字段</strong><small>未添加条件时，该字段的所有有效记录都会参与导入。</small></div><div class="metric-filter-list">${(item.filters || []).map((filter) => metricFilterRow(filter, columns)).join('')}</div><button type="button" class="metric-filter-add" aria-label="添加条件" title="添加条件">+</button></div></section>`;
+  function openImportDialog() { if (state.busy) return; setWorkspace('import'); byId('research-import-instructions').focus(); }
+  function addImportMessage(role, content) { const article = document.createElement('article'); article.className = `import-message ${role}`; article.innerHTML = `${role === 'assistant' ? '<p class="message-meta">星图智研 · 数据智能体</p>' : ''}<div class="message-body"><p>${escape(content)}</p></div>`; byId('research-import-thread').append(article); article.scrollIntoView({block:'nearest'}); return article; }
+  function updateImportFileLabel() { const file = byId('research-import-file').files[0]; byId('research-import-file-label').textContent = file ? `已选择：${file.name}` : '拖拽 Excel 或 CSV 到这里'; }
+  function renderImportTrace(trace, active = '') { if (!importTraceBox) { importTraceBox = document.createElement('article'); importTraceBox.className = 'import-trace'; byId('research-import-thread').append(importTraceBox); } importTraceBox.innerHTML = `<p class="message-meta">星图智研 · 解析依据</p><ol>${trace.map((item) => `<li data-state="${active === item.id ? 'active' : item.state || 'completed'}"><strong>${escape(item.title)}</strong><small>${escape(item.detail)}</small></li>`).join('')}</ol>`; importTraceBox.scrollIntoView({block:'nearest'}); }
+  function importMapping() {
+    const mapping = {};
+    const savedMapping = importState?.mapping || {};
+    importFields.forEach(([field]) => { const control = byId(`research-import-${field}`); mapping[field] = control ? control.value : (savedMapping[field] || ''); });
+    mapping.time_grain = byId('research-import-time-grain').value;
+    mapping.dimension_type = byId('research-import-dimension-type').value;
+    const statusColumn = byId('research-import-status_column');
+    const statusConstant = byId('research-import-status-constant');
+    mapping.status_column = statusColumn ? statusColumn.value : (savedMapping.status_column || '');
+    mapping.status_constant = statusConstant ? statusConstant.value : (savedMapping.status_constant || '');
+    mapping.status_mappings = [...document.querySelectorAll('[data-import-status]')].map((row) => ({source_value:row.dataset.importStatus, normalized_status:row.querySelector('select').value})).filter((item) => item.source_value && item.normalized_status);
+    ['project_constant','team_constant'].forEach((field) => {
+      const answer = byId(`research-import-answer-${field}`); mapping[field] = answer ? answer.value.trim() : (savedMapping[field] || '');
+    });
+    const periodInput = byId('research-import-period-constant');
+    mapping.period_constant = periodInput ? periodInput.value : (savedMapping.period_constant || '');
+    const metrics = [...document.querySelectorAll('[data-import-metric]')].map((row) => ({metric_name:row.querySelector('[data-field="metric_name"]').value.trim(), value_column:row.querySelector('[data-field="value_column"]').value, aggregation:row.querySelector('[data-field="aggregation"]').value, filters:[...row.querySelectorAll('[data-import-filter]')].map((filter) => ({column:filter.querySelector('[data-field="column"]').value, operator:filter.querySelector('[data-field="operator"]').value, value:filter.querySelector('[data-field="value"]').value.trim()})).filter((filter) => filter.column)})).filter((item) => item.metric_name);
+    if (metrics.length) mapping.metric_mappings = metrics;
+    return mapping;
+  }
+  function renderImportPreview(payload) {
+    importState = {...importState, mapping:payload.mapping};
+    const rows = payload.preview || []; const columns = ['source_row','time_grain','period_label','dimension_type','dimension_value','metric_key','metric_value'];
+    const aggregationLabels = Object.fromEntries([['sum','求和'],['average','平均值'],['count','计数'],['min','最小值'],['max','最大值'],['latest','最新值']]);
+    const operatorLabels = Object.fromEntries(filterOperators);
+    const rules = (payload.mapping?.metric_mappings || []).map((item) => { const conditions = (item.filters || []).map((filter) => `${filter.column} ${operatorLabels[filter.operator] || filter.operator}${filter.operator === 'empty' || filter.operator === 'not_empty' ? '' : ` ${filter.value}`}`).join('，且 '); return `<li><strong>${escape(item.metric_name || '自定义导入指标')}</strong>：取“${escape(item.value_column || '未选择字段')}”，按${escape(aggregationLabels[item.aggregation] || item.aggregation)}汇总${conditions ? `；仅当 ${escape(conditions)} 时导入。` : '；不设附加条件。'}</li>`; });
+    byId('research-import-plan').innerHTML = rules.length ? `<ol>${rules.join('')}</ol>` : '<p>尚未配置可导入的字段映射。</p>';
+    byId('research-import-summary').textContent = `源数据 ${payload.summary?.source_rows || 0} 行；可导入 ${payload.summary?.valid_rows || 0} 行；拒绝 ${payload.summary?.rejected_rows || 0} 行。`;
+    byId('research-import-table').innerHTML = rows.length ? `<table><thead><tr>${columns.map((column) => `<th>${escape(column)}</th>`).join('')}</tr></thead><tbody>${rows.map((row) => `<tr>${columns.map((column) => `<td>${escape(row[column])}</td>`).join('')}</tr>`).join('')}</tbody></table>` : '<p>当前映射没有生成可导入行。</p>';
+    byId('research-import-confirm').disabled = !rows.length || (payload.questions || []).some((item) => item.required);
+  }
+  function renderImportReview(payload) {
+    importState = {...importState, reference_options:payload.reference_options || importState?.reference_options || {}, status_values:payload.status_values || importState?.status_values || {}, status_labels:payload.status_labels || importState?.status_labels || {}};
+    const mapping = payload.mapping || {}; const columns = payload.columns || importState?.columns || []; const references = importState.reference_options || {};
+    if (payload.trace) renderImportTrace(payload.trace);
+    byId('research-import-mode').textContent = [payload.analysis_label || '规则与算法映射', payload.warning].filter(Boolean).join(' · ');
+    const metricOptions = references.metric_options || [];
+    const metrics = mapping.metric_mappings?.length ? mapping.metric_mappings : [{metric_key:mapping.metric_key_constant, metric_name:'自定义导入指标', value_column:mapping.metric_value_column, aggregation:'sum', filters:[]}];
+    const ownershipField = (columnField, constantField, label) => mapping[constantField] ? `<div class="import-fixed-dimension"><span>${label}</span><strong>${escape(mapping[constantField])}</strong><small>本批数据统一归属</small></div>` : `<label>${label}列<select id="research-import-${columnField}">${importOptions(columns, mapping[columnField])}</select></label>`;
+    const statusValues = importState.status_values?.[mapping.status_column] || (mapping.status_mappings || []).map((item) => item.source_value);
+    const mappedStatuses = Object.fromEntries((mapping.status_mappings || []).map((item) => [item.source_value, item.normalized_status]));
+    const statusSelect = (selected) => standardStatuses.map(([value, label]) => `<option value="${value}" ${selected === value ? 'selected' : ''}>${label}</option>`).join('');
+    const statusMapping = `<section class="import-status-mapping"><div><strong>状态映射</strong><small>将源状态标准化。标记为“已完成”或“已关闭”的记录符合交付完成口径；该映射会与本批事实一同保存。</small></div><label>源状态列<select id="research-import-status_column">${importOptions(columns, mapping.status_column)}</select></label>${mapping.status_column ? `<div class="status-map-list">${statusValues.length ? statusValues.map((value) => `<label data-import-status="${escape(value)}"><span>${escape(value)}</span><select>${statusSelect(mappedStatuses[value] || 'not_started')}</select></label>`).join('') : '<p>此状态列没有可识别的非空值。</p>'}</div>` : `<label>固定标准状态<select id="research-import-status-constant"><option value="">请选择</option>${statusSelect(mapping.status_constant)}</select><small>源文件没有状态列时，明确声明整批数据的状态。</small></label>`}</section>`;
+    byId('research-import-mapping').innerHTML = `<label>周期/日期列<select id="research-import-period_column">${importOptions(columns, mapping.period_column)}</select></label>`
+      + `<label>统一统计日期（可选）<input id="research-import-period-constant" type="date" value="${escape(mapping.period_constant || '')}"><small>清除日期列后，使用此日期归集整批数据。</small></label>`
+      + ownershipField('team_column', 'team_constant', '交付团队')
+      + ownershipField('project_column', 'project_constant', '项目集')
+      + statusMapping
+      + `<div class="import-paired-fields"><label>时间粒度<select id="research-import-time-grain">${['month','week','quarter','year','sprint'].map((value) => `<option value="${value}" ${mapping.time_grain === value ? 'selected' : ''}>${value}</option>`).join('')}</select></label><label>聚合维度<select id="research-import-dimension-type">${[['all','组织'],['team','交付团队'],['project','项目集']].map(([value,label]) => `<option value="${value}" ${mapping.dimension_type === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label></div>`
+      + `<section class="metric-mapping-plan"><div><strong>字段映射与导入条件</strong><small>一张卡片只对应一个源数据字段。先选择该字段要导入成什么指标，再设置仅对这一字段生效的条件；同一张卡片中的条件必须全部满足。</small></div>${metricNameDatalist(metricOptions)}<div id="research-import-metric-mappings">${metrics.map((item, index) => metricMappingRow(item, index, columns, metricOptions)).join('')}</div><button id="research-import-add-metric" type="button" class="metric-mapping-add">+ 新增字段映射</button></section>`;
+    const questions = payload.questions || [];
+    const choices = {project_constant:references.projects || [], team_constant:references.teams || [], metric_key_constant:[...new Set([...(references.recommended_metric_keys || []), ...(references.metric_keys || [])])], period_constant:[]};
+    const recommended = new Set(references.recommended_metric_keys || []);
+    const interview = payload.interview || [];
+    const interviewHtml = interview.length ? `<section class="import-interview"><p class="import-question-title">智能体需要你确认</p>${interview.map((item) => `<article><strong>${escape(item.title)}</strong><p>${escape(item.detail)}</p></article>`).join('')}</section>` : '';
+    byId('research-import-questions').innerHTML = `${interviewHtml}${questions.length ? `<p class="import-question-title">缺失的治理信息</p>${questions.map((item) => `<label>${escape(item.label)}${item.required ? '<b>必填</b>' : ''}<small>${escape(item.hint)}${item.field === 'metric_key_constant' && recommended.size ? ` 推荐：${[...recommended].join('、')}` : ''}</small>${item.type === 'date' ? `<input id="research-import-answer-${escape(item.field)}" type="date" value="${escape(mapping[item.field] || '')}">` : importChoiceInput(`research-import-answer-${item.field}`, mapping[item.field], `research-import-${item.field}-options`, choices[item.field], item.field === 'metric_key_constant' ? '可选择推荐值或输入新指标名称' : '可选择已有值或输入新值')}</label>`).join('')}` : '<p class="import-question-complete">已识别本次导入所需的治理口径。可继续编辑下方字段，输入新名称会作为本批次新增主数据使用。</p>'}`;
+    byId('research-import-review').hidden = false; renderImportPreview(payload);
+  }
+  async function analyzeImport(event) {
+    event?.preventDefault(); const file = byId('research-import-file').files[0]; if (!file) { importStatus('请点击 + 号选择 Excel 或 CSV，或直接拖拽文件。', 'error'); return; }
+    const button = byId('research-import-analyze'); button.disabled = true; button.textContent = '…'; button.setAttribute('aria-label', '正在分析'); button.title = '正在分析'; importStatus('正在提取字段并形成受控映射建议。');
+    addImportMessage('user', `上传 ${file.name}${byId('research-import-instructions').value.trim() ? '：' + byId('research-import-instructions').value.trim() : ''}`);
+    renderImportTrace([
+      {id:'parse', title:'解析源文件', detail:'正在读取表头、数据类型与样本记录。', state:'completed'},
+      {id:'mapping', title:'推断字段与指标映射', detail:'正在匹配周期、团队、项目集与数值字段。'},
+      {id:'model', title:'校验映射建议', detail:'正在按当前模型或规则模式校验建议。'},
+      {id:'gaps', title:'识别缺失治理口径', detail:'待字段映射完成后识别。'},
+      {id:'preview', title:'生成 EAV 预览', detail:'待映射校验完成后生成。'},
+    ], 'mapping');
+    window.setTimeout(() => { if (button.disabled) renderImportTrace([
+      {id:'parse', title:'解析源文件', detail:'已读取表头、数据类型与样本记录。', state:'completed'},
+      {id:'mapping', title:'推断字段与指标映射', detail:'已形成候选映射，正在校验。', state:'completed'},
+      {id:'model', title:'校验映射建议', detail:'正在按当前模型或规则模式校验建议。'},
+      {id:'gaps', title:'识别缺失治理口径', detail:'待映射校验完成后识别。'},
+      {id:'preview', title:'生成 EAV 预览', detail:'待映射校验完成后生成。'},
+    ], 'model'); }, 350);
+    try {
+      const form = new FormData(); form.append('file', file); form.append('import_instructions', byId('research-import-instructions').value.trim());
+      const response = await fetch('/api/admin/data-agent/analyze', {method:'POST', body:form}); const payload = await response.json(); if (!response.ok) throw new Error(payload.error || '导入分析失败');
+      importState = payload; renderImportReview(payload); addImportMessage('assistant', `已读取 ${payload.filename}。我已生成映射建议，并在下方列出需要你确认的治理信息。`); importStatus('请补全智能体提出的治理信息，再更新预览。', 'reachable');
+    } catch (error) { importStatus(error.message, 'error'); }
+    finally { button.disabled = false; button.textContent = '↑'; button.setAttribute('aria-label', '提交导入说明'); button.title = '提交导入说明'; }
+  }
+  async function previewImport() {
+    if (!importState?.batch_id) return; const button = byId('research-import-preview'); button.disabled = true;
+    try { const response = await fetch('/api/admin/data-agent/preview', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({batch_id:importState.batch_id, mapping:importMapping()})}); const payload = await response.json(); if (!response.ok) throw new Error(payload.error || '映射预览失败'); renderImportReview(payload); importStatus('预览已更新；请核对标准 EAV 行。', 'reachable'); }
+    catch (error) { importStatus(error.message, 'error'); }
+    finally { button.disabled = false; }
+  }
+  function showImportSuccess(payload) {
+    byId('research-import-success-summary').textContent = payload.message || '补充 EAV 事实已确认写入。';
+    byId('research-import-success-batch').textContent = payload.batch_id || '已确认';
+    byId('research-import-success-count').textContent = `${payload.imported_count || 0} 条`;
+    byId('research-import-success-rejected').textContent = `${payload.rejected_count || 0} 行`;
+    const locator = payload.locator || {};
+    const locatorGrain = ['month', 'week', 'quarter', 'year', 'sprint'].includes(locator.grain) ? locator.grain : 'month';
+    const links = [];
+    if (locator.project) links.push(`<a href="/delivery-efficiency?grain=${locatorGrain}&dimension=project&value=${encodeURIComponent(locator.project)}">按项目集「${escape(locator.project)}」查看</a>`);
+    if (locator.team) links.push(`<a href="/delivery-efficiency?grain=${locatorGrain}&dimension=team&value=${encodeURIComponent(locator.team)}">按交付团队「${escape(locator.team)}」查看</a>`);
+    byId('research-import-success-links').innerHTML = links.length ? links.join('') : '<span>本批数据包含多个项目集或团队，请在交付效能看板的筛选器中选择对应成员。</span>';
+    byId('research-import-success').showModal();
+  }
+  async function confirmImport() {
+    if (!importState?.batch_id || !window.confirm('确认写入补充 EAV 事实？该操作不会覆盖 Jira 自动指标。')) return;
+    const button = byId('research-import-confirm'); button.disabled = true;
+    try { const response = await fetch('/api/admin/data-agent/confirm', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({batch_id:importState.batch_id, mapping:importMapping()})}); const payload = await response.json(); if (!response.ok) throw new Error(payload.error || '确认导入失败'); importStatus(payload.message, 'reachable'); showImportSuccess(payload); importState = null; }
+    catch (error) { importStatus(error.message, 'error'); button.disabled = false; }
   }
   byId('research-form').addEventListener('submit', submit);
   question.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); submit(); } });
@@ -268,6 +393,15 @@
   byId('task-scope-kind').addEventListener('change', fillTaskScopeValues);
   byId('task-grain').addEventListener('change', fillTaskPeriods);
   byId('report-task-form').addEventListener('submit', submitTask);
+  byId('research-import-form').addEventListener('submit', analyzeImport);
+  byId('research-import-picker').addEventListener('click', () => byId('research-import-file').click());
+  byId('research-import-file').addEventListener('change', updateImportFileLabel);
+  ['dragenter','dragover'].forEach((type) => byId('research-import-form').addEventListener(type, (event) => { event.preventDefault(); byId('research-import-form').classList.add('dragging'); }));
+  ['dragleave','drop'].forEach((type) => byId('research-import-form').addEventListener(type, (event) => { event.preventDefault(); byId('research-import-form').classList.remove('dragging'); }));
+  byId('research-import-form').addEventListener('drop', (event) => { const file = event.dataTransfer?.files?.[0]; if (!file) return; const transfer = new DataTransfer(); transfer.items.add(file); byId('research-import-file').files = transfer.files; updateImportFileLabel(); importStatus('文件已就绪。输入业务说明后点击发送即可开始解析。', 'reachable'); });
+  byId('research-import-mapping').addEventListener('click', (event) => { const add = event.target.closest('#research-import-add-metric'); const remove = event.target.closest('.metric-mapping-remove'); const addFilter = event.target.closest('.metric-filter-add'); const removeFilter = event.target.closest('.metric-filter-remove'); const columns = importState?.columns || []; if (add) { const references = importState?.reference_options || {}; const metricOptions = references.metric_options || []; byId('research-import-metric-mappings').insertAdjacentHTML('beforeend', metricMappingRow({metric_name:metricOptions[0]?.name || '', value_column:'', aggregation:'sum', filters:[]}, document.querySelectorAll('[data-import-metric]').length, columns, metricOptions)); } if (remove) remove.closest('[data-import-metric]')?.remove(); if (addFilter) addFilter.closest('[data-import-metric]').querySelector('.metric-filter-list').insertAdjacentHTML('beforeend', metricFilterRow({column:'', operator:'equals', value:''}, columns)); if (removeFilter) removeFilter.closest('[data-import-filter]')?.remove(); });
+  byId('research-import-preview').addEventListener('click', previewImport);
+  byId('research-import-confirm').addEventListener('click', confirmImport);
   window.addEventListener('resize', () => state.biCharts.forEach((chart) => chart.resize()));
   state.clientId = makeClientId(); setExecution('algorithm'); renderMessages([]); refreshConversations();
 })();

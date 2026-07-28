@@ -192,6 +192,9 @@ def test_given_the_stella_workspace_when_opened_then_qa_and_report_task_modes_us
     source = (ROOT / 'static' / 'stella_research.js').read_text()
     assert 'data-workspace-mode="qa"' in page
     assert 'data-workspace-mode="task"' in page
+    assert 'data-workspace-mode="import"' in page
+    assert "const qa = mode === 'qa'" in source and "byId('research-import-form').hidden = !importing" in source
+    assert '.research-chat [hidden]{display:none!important}' in (ROOT / 'static' / 'stella_research.css').read_text()
     assert '规则化正式编制' in page and '模型专家增强编制' in page
     assert 'monthly_project_report' in page and 'annual_project_management_report' in page
     assert '/api/stella-research/tasks' in source

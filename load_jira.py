@@ -94,5 +94,5 @@ if __name__ == "__main__":
         if not source.exists():
             sys.exit(f"Source file missing: {source}")
         print(f"{table}: {import_source(table, source):,} rows loaded")
-    subprocess.run(["psql", DB_URL, "-v", "ON_ERROR_STOP=1", "-c", "SELECT refresh_metric_eav()"], check=True)
+    subprocess.run(["psql", DB_URL, "-v", "ON_ERROR_STOP=1", "-c", "SELECT refresh_metric_eav(); SELECT apply_metric_import_promotions()"], check=True)
     print("metric_eav refreshed")
