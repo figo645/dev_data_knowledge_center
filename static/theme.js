@@ -53,14 +53,25 @@
     topbar.append(title, actions); content.insertBefore(topbar, pageHeader || content.firstChild);
   });
   const current = window.location.pathname + window.location.search;
+  const isCurrentRoute = (href) => {
+    const target = new URL(href, window.location.origin);
+    if (target.pathname !== window.location.pathname) return false;
+    // Dashboard filters are persisted in the query string. They must not make
+    // the active workspace disappear from the grouped navigation. Admin panels
+    // are the exception because their query string selects a distinct panel.
+    if (target.pathname !== '/ai-admin' || !target.search) return true;
+    return target.search === window.location.search || !window.location.search && target.search === '?panel=models';
+  };
+  // Keep the default Admin route explicit for existing deep links and navigation
+  // contracts; regular workspaces intentionally ignore their filter query string.
+  const isDefaultAdmin = (href) => href === '/ai-admin?panel=models' && window.location.pathname === '/ai-admin' && !window.location.search;
   const navStateKey = 'stella-navigation-groups';
   let collapsed = {};
   try { collapsed = JSON.parse(localStorage.getItem(navStateKey) || '{}'); } catch (_) { collapsed = {}; }
   document.querySelectorAll('.sidebar nav').forEach((nav) => {
     nav.classList.add('grouped-navigation');
     nav.replaceChildren(...navGroups.map((group) => {
-      const isDefaultAdmin = (href) => href === '/ai-admin?panel=models' && window.location.pathname === '/ai-admin' && !window.location.search;
-      const active = group.items.some(([href]) => href === current || (!window.location.search && href === window.location.pathname) || isDefaultAdmin(href));
+      const active = group.items.some(([href]) => isCurrentRoute(href) || isDefaultAdmin(href));
       const section = document.createElement('section'); section.className = 'nav-group'; section.dataset.group = group.id;
       const toggle = document.createElement('button'); toggle.type = 'button'; toggle.className = 'nav-group-toggle'; toggle.textContent = group.label;
       const initiallyOpen = active || collapsed[group.id] === false;
@@ -71,7 +82,7 @@
       toggle.addEventListener('click', () => { const open = section.classList.contains('is-collapsed'); collapsed[group.id] = !open; localStorage.setItem(navStateKey, JSON.stringify(collapsed)); render(open); });
       group.items.forEach(([href, label]) => {
         const link = document.createElement('a'); link.className = 'nav-item'; link.href = href; link.textContent = label;
-        const isCurrent = href === current || (!window.location.search && href === window.location.pathname) || isDefaultAdmin(href);
+        const isCurrent = isCurrentRoute(href) || isDefaultAdmin(href);
         if (isCurrent) { link.classList.add('active'); link.setAttribute('aria-current', 'page'); }
         links.append(link);
       });

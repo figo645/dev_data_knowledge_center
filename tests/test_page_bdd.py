@@ -84,6 +84,15 @@ def test_given_any_workspace_when_rendered_then_the_stella_overview_shell_remain
     assert 'Overview is the shared shell' in theme
 
 
+def test_given_a_tab_or_time_grain_control_when_the_bootstrap_theme_is_applied_then_idle_and_selected_states_remain_distinct():
+    theme = (ROOT / 'static' / 'theme.css').read_text()
+
+    assert '.period-strip button,.segment button,.theme-switch button{background:var(--surface)!important;border-color:var(--line)!important;color:var(--muted)!important}' in theme
+    assert '.period-strip button:hover:not(:disabled),.segment button:hover:not(:disabled),.theme-switch button:hover:not(:disabled){background:var(--bs-primary)!important' in theme
+    assert '.period-strip button.active,.segment button.active,.theme-switch button.active{background:#dbeafe!important' in theme
+    assert 'body[data-theme="dark"] .period-strip button.active,body[data-theme="dark"] .segment button.active,body[data-theme="dark"] .theme-switch button.active{background:#1e3a8a!important' in theme
+
+
 def test_given_a_system_control_subpage_when_it_is_opened_then_only_its_matching_operational_panel_is_shown():
     page = (ROOT / 'templates' / 'ai_admin.html').read_text()
     source = (ROOT / 'static' / 'ai_admin.js').read_text()
@@ -128,6 +137,33 @@ def test_given_a_workspace_user_when_user_guidance_is_opened_then_they_can_choos
     assert '退出导览' in source and "event.key === 'Escape'" in source and 'prefers-reduced-motion' in source
     assert '.guide-showcase' in styles and '.guide-choice-grid' in styles and '.guide-spotlight' in styles
     assert '@media(max-width:640px)' in styles and '@media(prefers-reduced-motion:reduce)' in styles
+
+
+def test_given_the_user_guide_script_is_reloaded_or_a_tour_route_mismatches_then_it_does_not_duplicate_cards_or_redirect_forever():
+    source = (ROOT / 'static' / 'user_guide.js').read_text()
+
+    assert 'if (window.__stellaUserGuideReady) return;' in source
+    assert "document.querySelectorAll('.guide-showcase').forEach(deck => deck.remove())" in source
+    assert "outline ??= document.querySelector('.guide-spotlight')" in source
+    assert "caption ??= document.querySelector('.guide-caption')" in source
+    assert "pending?.index === index && pending.destination === step.path" in source
+    assert 'storeTour({ index, destination:step.path }); window.location.assign(step.path); return;' in source
+    assert "!trigger.dataset.guideBound" in source
+    assert 'function isCurrentTourRoute(step)' in source
+    assert 'window.location.pathname === destination.pathname' in source
+    assert '(!destination.search || window.location.search === destination.search)' in source
+
+
+def test_given_the_user_guidance_is_rendered_when_the_bootstrap_theme_is_active_then_primary_and_secondary_actions_keep_distinct_blue_black_white_states():
+    styles = (ROOT / 'static' / 'user_guide.css').read_text()
+
+    assert '.guide-next-button{border-color:var(--bs-primary)!important;background:var(--bs-primary)!important;color:#fff!important}' in styles
+    assert '.guide-text-button{background:transparent!important;color:var(--text)!important}' in styles
+    assert '.guide-choice{position:relative;' in styles
+    assert 'background:var(--surface)!important;color:var(--text)!important;text-align:left' in styles
+    assert '.guide-choice:hover:not(:disabled){border-color:#93c5fd!important;background:#eff6ff!important' in styles
+    assert '.guide-showcase-shell{position:relative;' in styles and 'background:#0f172a' in styles
+    assert 'body[data-theme="dark"] .guide-choice:hover:not(:disabled)' in styles
 
 
 def test_given_a_new_pmo_workspace_when_it_is_released_then_navigation_overview_and_user_guidance_reference_the_same_destination():
@@ -627,6 +663,22 @@ def test_given_a_stale_or_incomplete_cmmi_batch_when_polled_then_the_button_is_r
     assert "count(j.job_id) AS job_count" in backend
     assert "if jobs != total:" in backend
     assert '批次任务不完整' in backend
+
+
+def test_given_a_cmmi_queue_status_when_rendered_then_it_uses_bootstrap_semantic_phase_colors_in_both_themes():
+    source = (ROOT / 'static' / 'cmmi_assessment.js').read_text()
+    styles = (ROOT / 'static' / 'cmmi_assessment.css').read_text()
+
+    assert 'phaseNode.dataset.phase = phase;' in source
+    for phase in ('queued', 'collecting_metrics', 'model_reasoning', 'saving_snapshot', 'completed', 'failed', 'cancelled'):
+        assert f'[data-phase="{phase}"]' in styles
+    assert 'body[data-theme="dark"] .job-progress #cmmi-job-phase[data-phase="completed"]' in styles
+    assert 'background:#14532d;color:#dcfce7' in styles
+    assert 'background:#dcfce7;color:#166534' in styles
+    assert '.governance-grid{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(260px,.8fr)}' in styles
+    assert '.energy-track{height:8px' in styles
+    assert '.matrix-head,.matrix-row{display:grid;grid-template-columns:minmax(150px,1.6fr)' in styles
+    assert '.matrix-row{width:100%;border:0!important;border-top:1px solid var(--line)!important;border-radius:0!important;background:transparent!important' in styles
 
 
 def test_given_an_admin_operator_when_opening_stella_control_plane_then_queue_token_workflow_and_model_controls_are_explainable_and_actionable():

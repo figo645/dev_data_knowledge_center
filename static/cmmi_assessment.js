@@ -10,7 +10,10 @@ function renderJob(job) {
   const panel = document.querySelector('#cmmi-job-progress');
   const labels = { queued: '排队中', collecting_metrics: '收集指标', model_reasoning: '模型评估', saving_snapshot: '保存快照', completed: '已完成', failed: '失败', cancelled: '已停止' };
   panel.hidden = false;
-  document.querySelector('#cmmi-job-phase').textContent = labels[job.phase] || job.phase;
+  const phase = job.phase || 'queued';
+  const phaseNode = document.querySelector('#cmmi-job-phase');
+  phaseNode.textContent = labels[phase] || phase;
+  phaseNode.dataset.phase = phase;
   document.querySelector('#cmmi-job-message').textContent = job.error_message || job.message;
   document.querySelector('#cancel-cmmi').hidden = !['queued', 'collecting_metrics', 'model_reasoning', 'saving_snapshot'].includes(job.phase);
 }

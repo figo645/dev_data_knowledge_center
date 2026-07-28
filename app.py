@@ -2599,10 +2599,19 @@ def stella_research_conversations():
         ensure_stella_memory_storage()
         rows = query(f"""SELECT c.conversation_id,c.title,c.created_at,c.updated_at,
           coalesce((SELECT m.content FROM stella_research_messages m WHERE m.conversation_id=c.conversation_id
+                    AND m.role='user' ORDER BY m.id ASC LIMIT 1), '') AS initial_question,
+          coalesce((SELECT m.content FROM stella_research_messages m WHERE m.conversation_id=c.conversation_id
                     AND m.role='user' ORDER BY m.id DESC LIMIT 1), '') AS preview,
           (SELECT count(*) FROM stella_research_messages m WHERE m.conversation_id=c.conversation_id) AS message_count
           FROM stella_research_conversations c WHERE c.client_id={sql_lit(client_id)}
           ORDER BY c.updated_at DESC LIMIT 80""")
+        for row in rows:
+            # Present a deterministic research theme without changing the
+            # historic source question. Older rows used the raw first prompt
+            # as their saved title, while blank drafts have no subject yet.
+            title_source = row.get('initial_question') or row.get('preview') or row.get('title')
+            if str(title_source or '').strip():
+                row['display_title'] = stella_question_title(title_source)
         return jsonify({'conversations':rows})
     except (ValueError, subprocess.CalledProcessError) as error:
         return jsonify({'error':str(error)[:240]}), 400
@@ -2630,6 +2639,9 @@ def stella_research_conversation_detail(conversation_id):
             return jsonify({'error':'会话不存在或不属于当前工作区。'}), 404
         messages = query(f"""SELECT role,content,metadata,created_at FROM stella_research_messages
           WHERE conversation_id={sql_lit(conversation_id)} ORDER BY id""")
+        title_source = next((row.get('content') for row in messages if row.get('role') == 'user' and str(row.get('content') or '').strip()), conversation.get('title'))
+        if str(title_source or '').strip() not in {'', '新对话'}:
+            conversation['display_title'] = stella_question_title(title_source)
         return jsonify({'conversation':{**conversation, 'messages':messages}})
     except (ValueError, subprocess.CalledProcessError) as error:
         return jsonify({'error':str(error)[:240]}), 400

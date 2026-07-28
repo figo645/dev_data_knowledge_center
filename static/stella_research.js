@@ -38,6 +38,17 @@
     const date = value ? new Date(value) : null;
     return date && !Number.isNaN(date.valueOf()) ? date.toLocaleDateString('zh-CN', { month:'numeric', day:'numeric' }) : '';
   };
+  const conversationTitle = (conversation) => {
+    if (conversation.display_title) return conversation.display_title;
+    const source = String(conversation.initial_question || conversation.preview || conversation.title || '').toLowerCase();
+    if (/(综合评估|综合效能|整体评估|组织评估)/.test(source)) return '组织综合效能评估';
+    if (/(定义|口径|公式|名词|指标)/.test(source)) return '指标口径与定义说明';
+    if (/(人员|员工|账户|归属|角色)/.test(source)) return '人员归属与变动查询';
+    if (/(横向|比较|排名)/.test(source)) return '团队横向效能比较';
+    if (/(趋势|吞吐|缺陷|质量)/.test(source)) return '交付与质量趋势分析';
+    if (/(架构师|\bsa\b)/.test(source)) return '架构师综合效能排名';
+    return /^\d{1,4}[/-]\d{1,2}$/.test(source) ? '未命名研究' : (conversation.title || '未命名研究');
+  };
   const suggestionPrompts = {
     trend: { prompt: '请展示当前组织吞吐量和缺陷率的趋势图解读，说明最近周期变化与需要验证的事项。', topics: ['delivery', 'quality'] },
     comparison: { prompt: '请横向比较当前周期各交付团队的吞吐量和缺陷率分布，指出高低表现与需要核验的差异。', topics: ['comparison', 'delivery', 'quality'] },
@@ -120,11 +131,14 @@
   };
   const renderList = () => {
     const list = byId('conversation-list'); list.replaceChildren();
-    if (!state.conversations.length) { list.innerHTML = '<p class="conversation-empty">还没有历史问答。</p>'; return; }
-    state.conversations.forEach((conversation) => {
+    // A blank draft has no subject and therefore is not a history item. It
+    // becomes visible as soon as the first user question establishes a theme.
+    const conversations = state.conversations.filter((conversation) => String(conversation.preview || '').trim());
+    if (!conversations.length) { list.innerHTML = '<p class="conversation-empty">还没有历史研究。</p>'; return; }
+    conversations.forEach((conversation) => {
       const button = document.createElement('button'); button.type = 'button'; button.className = 'conversation-item';
       if (conversation.conversation_id === state.conversationId) button.classList.add('active');
-      button.innerHTML = `<strong>${escape(conversation.title || '新对话')}</strong><span>${escape(conversation.preview || '等待你的第一个问题')}</span><time>${escape(dateLabel(conversation.updated_at))}</time>`;
+      button.innerHTML = `<strong>${escape(conversationTitle(conversation))}</strong><span>${escape(conversation.preview)}</span><time>${escape(dateLabel(conversation.updated_at))}</time>`;
       button.addEventListener('click', () => loadConversation(conversation.conversation_id)); list.append(button);
     });
   };
@@ -156,7 +170,7 @@
       const response = await fetch(requestUrl(`/api/stella-research/conversations/${encodeURIComponent(conversationId)}`)); const result = await response.json();
       if (!response.ok) throw new Error(result.error || '无法加载会话');
       const conversation = result.conversation; state.conversationId = conversation.conversation_id; state.history = conversation.messages || [];
-      byId('research-title').textContent = conversation.title || '直接提问，持续追问'; renderMessages(state.history); renderList(); conversationStatus('');
+      byId('research-title').textContent = conversationTitle(conversation); renderMessages(state.history); renderList(); conversationStatus('');
     } catch (error) { conversationStatus(error.message); }
   }
   async function newConversation() {

@@ -110,6 +110,24 @@ def test_given_a_user_selects_each_research_mode_when_the_request_is_sent_then_i
     assert "topics:selected?.topics || []" in source
 
 
+def test_given_a_research_question_when_it_becomes_a_history_item_then_a_deterministic_topic_is_used_instead_of_the_raw_question_or_date():
+    assert research.question_title('请展示当前组织吞吐量和缺陷率的趋势图解读') == '交付与质量趋势分析'
+    assert research.question_title('请横向比较当前周期各交付团队的吞吐量和缺陷率分布') == '团队横向效能比较'
+    assert research.question_title('请解释百人天吞吐量和百人天缺陷率的定义') == '指标口径与定义说明'
+    assert research.question_title('请对当前组织进行综合评估分析') == '组织综合效能评估'
+    assert research.question_title('7/28') == '未命名研究'
+    source = (ROOT / 'static' / 'stella_research.js').read_text()
+    backend = (ROOT / 'app.py').read_text()
+    assert 'const conversationTitle = (conversation) => {' in source
+    assert "if (conversation.display_title) return conversation.display_title;" in source
+    assert "return /^\\d{1,4}[/-]\\d{1,2}$/.test(source) ? '未命名研究'" in source
+    assert "const conversations = state.conversations.filter((conversation) => String(conversation.preview || '').trim());" in source
+    assert "conversationTitle(conversation)" in source
+    assert "AND m.role='user' ORDER BY m.id ASC LIMIT 1), '') AS initial_question" in backend
+    assert "row['display_title'] = stella_question_title(title_source)" in backend
+    assert "conversation['display_title'] = stella_question_title(title_source)" in backend
+
+
 def test_given_a_glossary_or_people_question_when_routed_then_the_deterministic_api_adapters_are_selected():
     assert research.route_intents('请解释指标计算公式', ['glossary']) == ['glossary']
     assert research.route_intents('查询王工的人员信息', ['people']) == ['people']
@@ -144,6 +162,29 @@ def test_given_research_workspace_when_rendered_then_it_loads_the_shared_applica
     page = (ROOT / 'templates' / 'stella_research.html').read_text()
     assert "filename='dashboard.css'" in page
     assert "filename='stella_research.css'" in page
+
+
+def test_given_the_bootstrap_theme_when_stella_research_uses_choice_controls_then_only_submit_actions_are_primary_blue():
+    theme = (ROOT / 'static' / 'theme.css').read_text()
+    source = (ROOT / 'static' / 'stella_research.js').read_text()
+
+    assert '.stella-shell .conversation-item,.stella-shell .research-mode,.stella-shell .task-template,.stella-shell .report-method-card' in theme
+    assert '.stella-shell .research-mode{border-color:var(--line)!important;background:var(--surface)!important}' in theme
+    assert '.stella-shell .workspace-segment button,.stella-shell .execution-segment button' in theme
+    assert '.stella-shell .new-conversation,.stella-shell #research-submit' in theme
+    assert "const t = chartTokens();" in source
+    assert 'color:[t.cyan,t.coral]' in source
+
+
+def test_given_a_conversation_history_row_when_bootstrap_button_rules_are_applied_then_its_topic_preview_and_timestamp_remain_in_distinct_visible_cells():
+    theme = (ROOT / 'static' / 'theme.css').read_text()
+    page = (ROOT / 'templates' / 'stella_research.html').read_text()
+
+    assert '.stella-shell .conversation-item{display:grid!important;grid-template-columns:minmax(0,1fr) auto!important;grid-template-rows:auto auto!important' in theme
+    assert '.stella-shell .conversation-item strong{display:block!important;grid-row:1!important;grid-column:1!important' in theme
+    assert '.stella-shell .conversation-item span{display:block!important;grid-row:2!important;grid-column:1 / -1!important' in theme
+    assert '.stella-shell .conversation-item time{display:block!important;grid-row:1!important;grid-column:2!important' in theme
+    assert 'stella_research.css' in page and '?v=20260728-history' in page
 
 
 def test_given_a_persisted_stella_conversation_when_the_user_follows_up_then_server_history_is_used_and_the_turn_is_saved(monkeypatch):

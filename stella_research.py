@@ -206,4 +206,25 @@ def collect_facts(query, quote, question, scope, requested=(), risk_provider=Non
 
 def question_title(question):
     compact = re.sub(r"\s+", " ", str(question or "")).strip()
-    return compact[:72] or "未命名分析"
+    if not compact:
+        return "未命名研究"
+    if re.fullmatch(r"\d{1,4}[/-]\d{1,2}", compact):
+        return "未命名研究"
+    lowered = compact.lower()
+    routes = set(route_intents(compact))
+    if any(term in lowered for term in ("综合评估", "综合效能", "整体评估", "组织评估")):
+        return "组织综合效能评估"
+    if "glossary" in routes:
+        return "指标口径与定义说明"
+    if "people" in routes:
+        return "人员归属与变动查询"
+    if "comparison" in routes:
+        return "团队横向效能比较"
+    if {"delivery", "quality"}.issubset(routes) and any(term in lowered for term in ("趋势", "变化", "近期", "最近")):
+        return "交付与质量趋势分析"
+    if "sa_ranking" in routes:
+        return "架构师综合效能排名"
+    labels = {key: label for key, label, _ in TOPICS}
+    if routes:
+        return f"{labels[next(iter(routes))]}分析"
+    return compact[:36]
