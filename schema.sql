@@ -288,3 +288,37 @@ CREATE TABLE IF NOT EXISTS stella_report_tasks (
 );
 CREATE INDEX IF NOT EXISTS stella_report_tasks_client_idx
     ON stella_report_tasks (client_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS stella_scheduled_tasks (
+    schedule_id text PRIMARY KEY,
+    client_id text NOT NULL,
+    title text NOT NULL,
+    prompt text NOT NULL,
+    execution_mode text NOT NULL CHECK (execution_mode IN ('algorithm','llm')),
+    cadence text NOT NULL CHECK (cadence IN ('minutely','hourly','daily','weekly','monthly')),
+    scope jsonb NOT NULL DEFAULT '{}'::jsonb,
+    api_plan jsonb NOT NULL DEFAULT '{}'::jsonb,
+    task_kind text NOT NULL DEFAULT 'report' CHECK (task_kind IN ('report','risk_scan','risk_rule')),
+    system_managed boolean NOT NULL DEFAULT false,
+    rule_config jsonb NOT NULL DEFAULT '{}'::jsonb,
+    schedule_config jsonb NOT NULL DEFAULT '{}'::jsonb,
+    active boolean NOT NULL DEFAULT true,
+    next_run_at timestamptz NOT NULL DEFAULT now(),
+    last_run_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS stella_scheduled_tasks_due_idx ON stella_scheduled_tasks (active,next_run_at);
+
+CREATE TABLE IF NOT EXISTS stella_scheduled_task_runs (
+    run_id text PRIMARY KEY,
+    schedule_id text NOT NULL REFERENCES stella_scheduled_tasks(schedule_id) ON DELETE CASCADE,
+    status text NOT NULL,
+    phase text NOT NULL DEFAULT 'queued',
+    report_content text,
+    execution_log jsonb NOT NULL DEFAULT '[]'::jsonb,
+    error_message text,
+    started_at timestamptz NOT NULL DEFAULT now(),
+    completed_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS stella_scheduled_task_runs_schedule_idx ON stella_scheduled_task_runs (schedule_id,started_at DESC);

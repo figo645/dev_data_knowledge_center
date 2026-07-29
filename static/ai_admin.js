@@ -33,7 +33,7 @@ async function saveAiCapability(event) {
 function renderPresentationMasking(config) {
   const enabled = Boolean(config.enabled); byId('presentation-masking-toggle').checked = enabled;
   byId('presentation-masking-title').textContent = enabled ? '页面脱敏模式已开启' : '页面脱敏模式已关闭';
-  byId('presentation-masking-description').textContent = enabled ? '当前浏览器的 HTML 与图表 API 数据会隐藏品牌名称。' : '当前浏览器显示原始页面文本。';
+  byId('presentation-masking-description').textContent = enabled ? '当前浏览器的 HTML 与图表 API 数据会隐藏品牌、团队与人员名称。' : '当前浏览器显示原始页面文本。';
   byId('presentation-masking-toggle-label').textContent = enabled ? '脱敏展示' : '原始展示';
   setMessage('presentation-masking-message', config.notice || '', enabled ? 'reachable' : '');
 }

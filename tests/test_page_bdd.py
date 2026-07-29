@@ -119,7 +119,7 @@ def test_given_a_workspace_user_when_user_guidance_is_opened_then_they_can_choos
     styles = (ROOT / 'static' / 'user_guide.css').read_text()
 
     assert "guideButton.textContent = '用户指引'" in navigation
-    assert "guideScript.src = '/static/user_guide.js'" in navigation
+    assert "guideScript.src = '/static/user_guide.js?v=20260729-tour-route'" in navigation
     assert '功能走马灯' in source and '全页面导览' in source
     assert "path:'/delivery-efficiency'" in source and "path:'/stella-research'" in source and "path:'/pmo-command'" in source and "path:'/retrospectives'" in source and "path:'/ai-admin?panel=system'" in source
     assert '让每一张图都能说明自己' in source and '图表即问即答' in source
@@ -128,6 +128,17 @@ def test_given_a_workspace_user_when_user_guidance_is_opened_then_they_can_choos
     assert '退出导览' in source and "event.key === 'Escape'" in source and 'prefers-reduced-motion' in source
     assert '.guide-showcase' in styles and '.guide-choice-grid' in styles and '.guide-spotlight' in styles
     assert '@media(max-width:640px)' in styles and '@media(prefers-reduced-motion:reduce)' in styles
+
+
+def test_given_a_tour_step_for_the_delivery_dashboard_when_the_dashboard_adds_filter_query_parameters_then_the_tour_stays_on_the_second_step_without_a_redirect_loop():
+    source = (ROOT / 'static' / 'user_guide.js').read_text()
+
+    assert 'function isCurrentTourRoute(step)' in source
+    assert 'window.location.pathname === destination.pathname' in source
+    assert '(!destination.search || window.location.search === destination.search)' in source
+    assert 'if (!isCurrentTourRoute(step)) {' in source
+    assert 'pending?.index === index && pending.destination === step.path' in source
+    assert 'storeTour({ index, destination:step.path }); window.location.assign(step.path); return;' in source
 
 
 def test_given_a_new_pmo_workspace_when_it_is_released_then_navigation_overview_and_user_guidance_reference_the_same_destination():
@@ -161,6 +172,20 @@ def test_given_a_workspace_is_available_in_navigation_when_the_overview_is_rende
     assert "['/meetings','沟通管理']" in (ROOT / 'static' / 'theme.js').read_text()
     for path in expected_workspaces:
         assert f'href="{path}"' in overview
+
+
+def test_given_new_pmo_automation_and_data_agent_capabilities_when_the_overview_is_rendered_then_their_workspaces_and_governance_path_are_explicit():
+    overview = (ROOT / 'templates' / 'stella_overview.html').read_text()
+    research = (ROOT / 'static' / 'stella_research.js').read_text()
+    guide = (ROOT / 'static' / 'user_guide.js').read_text()
+
+    assert '风险行动趋势' in overview and '定时任务与工作流' in overview
+    assert '挂起管理' in overview and 'href="/scheduled-tasks"' in overview
+    assert '星图智研与数据智能体' in overview and 'href="/stella-research?workspace=import"' in overview
+    assert "new URLSearchParams(window.location.search).get('workspace')" in research
+    assert "['qa','task','import','schedule'].includes(requestedWorkspace)" in research
+    assert "path:'/scheduled-tasks'" in guide and '让治理规则按计划执行' in guide
+    assert '自动化</li><li>复盘' in overview
 
 
 def test_given_project_and_delivery_team_filters_when_any_governance_workspace_is_used_then_they_share_one_valid_jira_relationship_set():
@@ -285,7 +310,7 @@ def test_given_a_user_opens_the_homepage_when_the_stella_architecture_is_rendere
     for target in ('/pmo-command', '/risk-actions', '/meetings', '/knowledge-graph', '/ops-tickets', '/delivery-efficiency', '/stella-research', '/metric-encyclopedia'):
         assert f'href="{target}"' in page
     assert 'AI-NATIVE PMO GOVERNANCE ARCHITECTURE' in page and '从信息噪音走向治理闭环' in page
-    assert 'PMO 治理闭环' in page and '事实</li><li>洞察</li><li>判断</li><li>行动</li><li>复盘' in page
+    assert 'PMO 治理闭环' in page and '事实</li><li>洞察</li><li>判断</li><li>行动</li><li>自动化</li><li>复盘' in page
     assert '智能分析与解释' in page and '图表智能解读' in page and '图表即问即答' in page
     assert '.card-primary:focus-visible' in styles and '.card-links a:focus-visible' in styles
     assert '.architecture-layer{display:grid;grid-template-columns:148px repeat(4,minmax(0,1fr))' in styles
@@ -299,13 +324,61 @@ def test_given_a_pmo_user_when_the_command_center_is_opened_then_cross_system_fa
     backend = (ROOT / 'app.py').read_text()
 
     assert '项目状态智能汇总' in page and '事实信号' in page and '待验证' in page
-    assert '风险与行动中心' in page and 'project-health-chart' in page
+    assert '风险与行动中心' in page and 'delivery-queue-chart' in page and 'operations-queue-chart' in page
+    assert 'GOVERNANCE QUEUE' in page and '交付治理队列' in page and '运维治理队列' in page
+    assert 'href="/delivery-efficiency">交付效能</a>' not in page
     assert "@app.get('/pmo-command')" in backend
     assert "@app.get('/api/pmo-command')" in backend
     assert "fetch('/api/pmo-command')" in source
+    assert 'queueDrill' in source and 'delivery_queue' in source and 'operations_queue' in source
+    assert 'queueDestination' in source and 'window.location.assign(queueDestination(type, row))' in source
+    assert "query.set('item_ids', itemIds.join(','))" in source
+    assert "query.set('start', start)" in source and "query.set('end', end)" in source
+    assert '点击柱状图进入风险与行动中心' in source
     assert '所有事项均为跨系统事实信号形成的治理候选项' in backend
+    assert "'delivery_queue':delivery_queue" in backend and "'operations_queue':operations_queue" in backend
+    assert "'ops_groups':ops_groups" in backend and "signals.get('ops_groups', [])" in backend
     assert 'PMO_SIGNAL_CACHE_TTL_SECONDS = 60' in backend
     assert 'One database round-trip keeps the command center responsive' in backend
+
+
+def test_given_a_user_clicks_a_governance_queue_bar_when_the_action_center_opens_then_the_source_and_scope_filters_are_preserved():
+    source = (ROOT / 'static' / 'risk_actions.js').read_text()
+    assert "riskEntry.get('source')" in source and "riskEntry.get('scope')" in source and "riskEntry.get('item_ids')" in source
+    assert "query.set('source',riskState.source)" in source and "query.set('scope',riskState.scope)" in source and "query.set('item_ids',riskState.itemIds)" in source
+    candidates = [
+        {'item_id':'gai_delivery','source':'研发效能','source_scope':'项目甲','project':'项目甲','delivery_team':'团队甲','assignee_name':'','governance_status':'triage'},
+        {'source':'运维工单','source_scope':'运维组甲','project':'','delivery_team':'','assignee_name':'','governance_status':'triage'},
+        {'item_id':'gai_other','source':'运维工单','source_scope':'运维组甲','project':'','delivery_team':'','assignee_name':'','governance_status':'triage'},
+    ]
+    candidates[1]['item_id'] = 'gai_ops'
+    with web_app.app.test_request_context('/api/risk-actions?source=运维工单&scope=运维组甲&item_ids=gai_ops'):
+        assert web_app.filter_governance_items(candidates) == [candidates[1]]
+
+
+def test_given_project_collections_and_operations_teams_when_the_governance_queue_loads_then_every_scope_is_present_and_has_drilldown_items(monkeypatch):
+    monkeypatch.setattr(web_app, 'governance_time_window', lambda: ('2026-04', '2026-04', ['2026-04']))
+    monkeypatch.setattr(web_app, 'organization_dimension_options', lambda: {
+        'projects':['项目甲', '项目乙'], 'teams':['团队甲'],
+        'team_project_pairs':[{'project':'项目甲', 'team':'团队甲'}],
+    })
+    monkeypatch.setattr(web_app, 'pmo_signal_data', lambda: {
+        'periods':{'delivery':'2026-04-01', 'meetings':'2026-04-01', 'ops':'2026-04-01', 'devops':'2026-04-01', 'releases':'2026-04-01'},
+        'projects':[{'name':'项目甲','throughput':20,'defect_rate':3,'story_points':60}, {'name':'项目乙','throughput':10,'defect_rate':0,'story_points':30}],
+        'ops_groups':[{'name':'运维组甲','ticket_count':12,'active_count':3,'overdue_count':2}, {'name':'运维组乙','ticket_count':7,'active_count':0,'overdue_count':0}],
+        'meeting_teams':[], 'candidates':[], 'notice':'治理候选项仅供核验。',
+    })
+    monkeypatch.setattr(web_app, 'governance_action_items', lambda _candidates: [
+        {'item_id':'gai_delivery','source':'研发效能','source_scope':'项目甲','severity':'attention','title':'交付核验','facts':'缺陷率偏高','next_step':'核验版本','status_label':'待研判','assignee_name':''},
+        {'item_id':'gai_ops','source':'运维工单','source_scope':'运维组甲','severity':'risk','title':'逾期工单','facts':'逾期 2','next_step':'派发负责人','status_label':'待派发','assignee_name':''},
+    ])
+    monkeypatch.setattr(web_app, 'governance_action_trends', lambda _start, _end: {'delivery':[], 'operations':[]})
+    payload = web_app.app.test_client().get('/api/pmo-command').get_json()
+    assert [row['name'] for row in payload['delivery_queue']] == ['项目甲', '项目乙']
+    assert [row['name'] for row in payload['operations_queue']] == ['运维组甲', '运维组乙']
+    assert payload['delivery_queue'][0]['queue_items'][0]['item_id'] == 'gai_delivery'
+    assert payload['operations_queue'][0]['risk_count'] == 1
+    assert payload['operations_queue'][1]['queue_count'] == 0
 
 
 def test_given_a_pmo_user_when_filtering_governance_workspaces_then_time_range_and_jira_backed_searchable_dimensions_are_available():
@@ -336,9 +409,79 @@ def test_given_pmo_evidence_signals_when_a_manager_opens_the_action_center_then_
     assert '打开来源工作区' in source and '候选项由透明规则汇聚' in page
     assert "@app.get('/risk-actions')" in backend
     assert "@app.get('/api/risk-actions')" in backend
-    assert "fetch('/api/risk-actions')" in source
+    assert "'/api/risk-actions'" in source and "{cache:'no-store'}" in source
     for source_name in ('研发效能', '会议治理', '运维工单', 'DevOps 工单', '发布治理'):
         assert source_name in backend
+
+
+def test_given_a_candidate_waiting_for_triage_when_a_pmo_user_opens_the_risk_page_then_the_user_can_choose_a_governed_disposition():
+    source = (ROOT / 'static' / 'risk_actions.js').read_text()
+
+    # A candidate must be actionable before it is assigned. Starting work uses
+    # the selected operator as the audited default owner; terminal decisions
+    # still require the decision-note dialog.
+    assert "triage:['start','accept_risk','reject']" in source
+    assert "item.governance_status==='triage' ? '研判处置' : '状态操作'" in source
+    assert "terminalActions.has(button.dataset.action)" in source
+
+
+def test_given_a_user_selects_the_chinese_triage_label_and_a_july_range_when_filtering_governance_then_only_july_triage_items_are_returned():
+    candidates = [
+        {'item_id':'gai_july_triage', 'governance_status':'triage', 'last_seen_at':'2026-07-29 09:00:00', 'updated_at':'2026-07-29 09:00:00'},
+        {'item_id':'gai_april_triage', 'governance_status':'triage', 'last_seen_at':'2026-04-30 09:00:00', 'updated_at':'2026-04-30 09:00:00'},
+        {'item_id':'gai_july_assigned', 'governance_status':'assigned', 'last_seen_at':'2026-07-29 09:00:00', 'updated_at':'2026-07-29 09:00:00'},
+    ]
+
+    # The UI sends the displayed Chinese label, not the persisted `triage`
+    # code. This is shared by /api/risk-actions and /api/pmo-command.
+    with web_app.app.test_request_context('/api/risk-actions?status=待研判&start=2026-07&end=2026-07'):
+        assert [item['item_id'] for item in web_app.filter_governance_items(candidates)] == ['gai_july_triage']
+    with web_app.app.test_request_context('/api/pmo-command?status=triage&start=2026-07&end=2026-07'):
+        assert [item['item_id'] for item in web_app.filter_governance_items(candidates)] == ['gai_july_triage']
+
+
+def test_given_a_pmo_time_range_when_action_trends_are_requested_then_daily_new_and_cumulative_series_are_split_by_delivery_and_operations(monkeypatch):
+    captured = []
+
+    def fake_query(sql):
+        captured.append(sql)
+        return [
+            {'day':'2026-07-01', 'domain':'delivery', 'new_count':'2', 'cumulative_count':'2'},
+            {'day':'2026-07-01', 'domain':'operations', 'new_count':'1', 'cumulative_count':'1'},
+            {'day':'2026-07-02', 'domain':'delivery', 'new_count':'0', 'cumulative_count':'2'},
+            {'day':'2026-07-02', 'domain':'operations', 'new_count':'3', 'cumulative_count':'4'},
+        ]
+
+    monkeypatch.setattr(web_app, 'query', fake_query)
+    with web_app.app.test_request_context('/api/pmo-command?status=待研判&team=团队甲'):
+        result = web_app.governance_action_trends('2026-07', '2026-07')
+
+    assert result['delivery'][-1] == {'day':'2026-07-02', 'new_count':0, 'cumulative_count':2}
+    assert result['operations'][-1] == {'day':'2026-07-02', 'new_count':3, 'cumulative_count':4}
+    assert "item.source IN ('运维工单','DevOps 工单')" in captured[0]
+    assert "item.governance_status='triage'" in captured[0]
+    assert "coalesce(item.delivery_team,'')='团队甲'" in captured[0]
+    assert 'sum(new_count) OVER (PARTITION BY domain ORDER BY day)' in captured[0]
+
+
+def test_given_jira_metrics_end_in_april_when_a_july_risk_scan_updates_governance_items_then_the_risk_time_range_includes_july(monkeypatch):
+    """The governance workspace must not hide action lifecycle months.
+
+    Jira facts can legitimately stop before a scheduled governance scan runs.
+    The date picker is therefore the union of EAV fact months and persisted
+    governance-item activity, rather than only the EAV data horizon.
+    """
+    seen_sql = []
+
+    def fake_query(sql):
+        seen_sql.append(sql)
+        return [{'period': '2024-01'}, {'period': '2026-04'}, {'period': '2026-07'}]
+
+    monkeypatch.setattr(web_app, 'query', fake_query)
+
+    assert web_app.governance_available_periods() == ['2024-01', '2026-04', '2026-07']
+    assert 'governance_action_items' in seen_sql[0]
+    assert 'greatest(last_seen_at,updated_at)' in seen_sql[0]
 
 
 def test_given_the_local_qwen3_profile_when_it_streams_a_chart_insight_then_the_adapter_keeps_private_reasoning_out_of_the_visible_result():
@@ -1293,3 +1436,38 @@ def test_given_completed_supplemental_facts_when_the_reviewer_approves_a_deliver
     assert 'review-imported-metrics' in template and 'promotion-dialog' in template
     assert 'openPromotionDialog' in dashboard and '/api/imported-metrics/promote' in dashboard
     assert 'metric_import_promotions' in schema and 'apply_metric_import_promotions' in schema
+
+def test_given_an_organization_pa_coverage_row_when_clicked_then_its_evidence_detail_dialog_is_available():
+    template = (ROOT / 'templates' / 'cmmi_assessment.html').read_text()
+    source = (ROOT / 'static' / 'cmmi_assessment.js').read_text()
+    styles = (ROOT / 'static' / 'cmmi_assessment.css').read_text()
+
+    assert 'id="pa-assessment-detail"' in template
+    assert "row.addEventListener('click', () => showPracticeAreaAssessment(domain))" in source
+    assert "row.addEventListener('keydown', (event) =>" in source
+    assert "row.setAttribute('role', 'button'); row.tabIndex = 0;" in source
+    assert "row.setAttribute('aria-label', `查看 ${domain.code || 'PA'} ${domain.name || ''} 的评估详情`)" in source
+    assert 'function showPracticeAreaAssessment(domain)' in source
+    assert '目标要求与当前证据' in source
+    assert '优先补证事项' in source
+    assert '不构成正式 CMMI 认证、成熟度等级或过程域能力评级' in source
+    assert '.energy-row:focus-visible' in styles
+    assert '.pa-requirement-row' in styles
+
+
+def test_given_selected_project_collections_when_cmmi_organization_assessment_loads_then_the_scope_is_sent_to_the_preview_and_kept_separate_from_global_snapshots(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(web_app, 'meeting_cmmi_context', lambda grain, dimension, period, projects: captured.update({
+        'grain':grain, 'dimension':dimension, 'period':period, 'projects':projects,
+    }) or {'evaluation_level':'organization', 'scope_projects':projects})
+
+    response = web_app.app.test_client().get('/api/meetings/cmmi-assessment/context?grain=month&dimension=organization&period=2026-04-01&project=项目甲&project=项目乙')
+    assert response.status_code == 200
+    assert captured == {'grain':'month', 'dimension':'organization', 'period':'2026-04-01', 'projects':['项目乙','项目甲']}
+    source = (ROOT / 'static' / 'cmmi_assessment.js').read_text()
+    template = (ROOT / 'templates' / 'cmmi_assessment.html').read_text()
+    backend = (ROOT / 'app.py').read_text()
+    assert 'id="cmmi-scope-dialog"' in template and '评估范围：全组织' in template
+    assert "params.append('project', project)" in source
+    assert 'projects: state.projects' in source
+    assert 'scope_projects={sql_lit(cmmi_project_scope(projects))}::jsonb' in backend

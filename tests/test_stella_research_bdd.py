@@ -136,6 +136,9 @@ def test_given_a_chatbi_research_result_when_it_contains_facts_then_echarts_visu
     assert "name:'百人天缺陷率',type:'bar'" in source
     assert "'人员与变动快照'" in source
     assert "'指标小百科口径关系'" in source
+    assert 'try {' in source and 'ChatBI chart skipped:' in source
+    assert 'id:`metric-${index}`' in source and 'source:`metric-${index}`' in source
+    assert 'params?.[0]?.dataIndex' in source
     assert 'facts:complete.facts || []' in source
     assert "'facts':context['facts']" in backend
 

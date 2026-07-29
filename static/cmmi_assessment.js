@@ -1,9 +1,40 @@
-const state = { grain: 'month', dimension: 'organization', period: '', payload: null, batchId: '' };
+const state = { grain: 'month', dimension: 'organization', period: '', payload: null, batchId: '', projects: [], availableProjects: [] };
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
 let jobPollTimer;
 
 function jobStorageKey() {
-  return `cmmi-assessment-batch:${state.grain}:${state.dimension}`;
+  return `cmmi-assessment-batch:${state.grain}:${state.dimension}:${state.projects.join('|')}`;
+}
+
+function cmmiScopeParams(values = {}) {
+  const params = new URLSearchParams(values);
+  state.projects.forEach((project) => params.append('project', project));
+  return params;
+}
+
+function renderScopeButton() {
+  const button = document.querySelector('#cmmi-scope-button');
+  if (!button) return;
+  button.textContent = state.projects.length ? `评估范围：${state.projects.length} 个项目集` : '评估范围：全组织';
+}
+
+function renderScopeOptions() {
+  const root = document.querySelector('#cmmi-project-options');
+  const query = document.querySelector('#cmmi-project-search').value.trim().toLowerCase();
+  const projects = state.availableProjects.filter((project) => project.toLowerCase().includes(query));
+  root.replaceChildren(...projects.map((project) => {
+    const label = document.createElement('label'); label.className = 'cmmi-project-option';
+    const input = document.createElement('input'); input.type = 'checkbox'; input.value = project; input.checked = state.projects.includes(project);
+    input.addEventListener('change', () => { state.projects = input.checked ? [...new Set([...state.projects, project])].sort() : state.projects.filter((item) => item !== project); });
+    const text = document.createElement('span'); text.textContent = project; label.append(input, text); return label;
+  }));
+}
+
+async function loadScopeProjects() {
+  const response = await fetch('/api/meetings/cmmi-assessment/projects');
+  if (!response.ok) throw new Error('项目集范围选项加载失败');
+  state.availableProjects = (await response.json()).projects || [];
+  renderScopeButton();
 }
 
 function renderJob(job) {
@@ -90,7 +121,8 @@ function renderSnapshot(snapshot, warning = '') {
   status.textContent = snapshot.status === 'completed' ? 'CMMI 与交付 AI 联合评估快照' : `模型未完成，当前为规则快照${warning ? '：' + warning : ''}`;
   const source = snapshot.source_metrics || {};
   const isOrganization = source.evaluation_level === 'organization';
-  const flags = [source.communication_management_available ? '沟通管理数据已纳入' : '沟通管理数据待补充', isOrganization ? (source.deliverable_evidence_available ? '产出物已纳入' : '产出物待补充') : '产出物：仅组织级评价', source.efficiency_data?.length ? '效能数据已纳入' : '效能数据待补充'];
+  const scopedProjects = source.scope_projects || [];
+  const flags = [scopedProjects.length ? `评估范围：${scopedProjects.length} 个项目集` : '评估范围：全组织', source.communication_management_available ? '沟通管理数据已纳入' : '沟通管理数据待补充', isOrganization ? (source.deliverable_evidence_available ? '产出物已纳入' : '产出物待补充') : '产出物：仅组织级评价', source.efficiency_data?.length ? '效能数据已纳入' : '效能数据待补充'];
   document.querySelector('#cmmi-coverage').textContent = flags.join(' · ');
   renderGovernanceVisual(source, snapshot.assessment || '评估快照为空。');
 }
@@ -110,6 +142,13 @@ function addCoverageBar(parent, domain) {
   const value = numeric(domain.coverage_percent);
   const level = value === null ? 'yellow' : value < 60 ? 'red' : value < 85 ? 'yellow' : 'blue';
   const row = document.createElement('div'); row.className = `energy-row is-${level}`;
+  row.setAttribute('role', 'button'); row.tabIndex = 0;
+  row.setAttribute('aria-label', `查看 ${domain.code || 'PA'} ${domain.name || ''} 的评估详情`);
+  row.addEventListener('click', () => showPracticeAreaAssessment(domain));
+  row.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault(); showPracticeAreaAssessment(domain);
+  });
   const meta = document.createElement('div'); meta.className = 'energy-meta';
   const name = document.createElement('span'); name.textContent = `${domain.code} · ${domain.name}`;
   const score = document.createElement('strong'); score.textContent = value === null ? '需刷新' : `${value}%`;
@@ -127,6 +166,55 @@ function addCoverageBar(parent, domain) {
     row.append(requirements);
   }
   parent.append(row);
+}
+
+function practiceAreaPeriodLabel() {
+  const grainLabel = state.grain === 'month' ? '月度' : state.grain === 'quarter' ? '季度' : '年度';
+  return `${state.period || '当前'} · ${grainLabel}组织范围`;
+}
+
+function practiceAreaRequirementRow(requirement) {
+  const row = document.createElement('div'); row.className = 'pa-requirement-row';
+  const label = document.createElement('span');
+  label.textContent = `L${requirement.tier || '--'} · ${requirement.label || '未命名目标要求'}`;
+  const status = document.createElement('strong');
+  status.className = requirement.met ? 'is-met' : 'is-gap';
+  status.textContent = requirement.met ? '已具备可验证证据' : '待补证';
+  row.append(label, status);
+  return row;
+}
+
+function showPracticeAreaAssessment(domain) {
+  if (!domain) return;
+  const dialog = document.querySelector('#pa-assessment-detail');
+  const content = document.querySelector('#pa-assessment-content');
+  const value = numeric(domain.coverage_percent);
+  const requirements = Array.isArray(domain.requirements) ? domain.requirements : [];
+  const gaps = Array.isArray(domain.gaps) ? domain.gaps : [];
+  document.querySelector('#pa-assessment-title').textContent = `${domain.code || 'PA'} · ${domain.name || '过程域'} 评估详情`;
+  document.querySelector('#pa-assessment-period').textContent = practiceAreaPeriodLabel();
+  document.querySelector('#pa-assessment-meta').textContent = domain.scope || '组织级 CMMI 3.0 Practice Area 证据映射';
+
+  const summary = document.createElement('section'); summary.className = 'team-detail-summary pa-detail-summary';
+  [
+    ['目标要求覆盖', value === null ? '需刷新' : `${value}%`],
+    ['已具备证据', `${domain.covered_count ?? 0} 项`],
+    ['目标要求总数', `${domain.required_count ?? requirements.length} 项`],
+    ['待补证项', `${gaps.length} 项`],
+  ].forEach(([label, metric]) => { const item = document.createElement('div'); const name = document.createElement('span'); name.textContent = label; const measure = document.createElement('strong'); measure.textContent = metric; item.append(name, measure); summary.append(item); });
+
+  const requirementsSection = document.createElement('section'); requirementsSection.className = 'team-domain-list pa-requirement-list';
+  const requirementsTitle = document.createElement('h3'); requirementsTitle.textContent = '目标要求与当前证据'; requirementsSection.append(requirementsTitle);
+  if (requirements.length) requirements.forEach((requirement) => requirementsSection.append(practiceAreaRequirementRow(requirement)));
+  else requirementsSection.append(teamDetailCard('要求映射待生成', '该历史快照尚未包含逐项要求映射。可刷新当前时间粒度以生成新的差距快照。', 'yellow'));
+
+  const gapsSection = document.createElement('section'); gapsSection.className = 'team-recommendations pa-gap-list';
+  const gapsTitle = document.createElement('h3'); gapsTitle.textContent = '优先补证事项'; gapsSection.append(gapsTitle);
+  if (gaps.length) gaps.forEach((gap, index) => gapsSection.append(teamDetailCard(`待补证 ${index + 1}`, gap, index === 0 ? 'red' : 'yellow')));
+  else gapsSection.append(teamDetailCard('当前观察', '当前目标映射要求均已找到可验证证据，仍应由过程负责人抽样核验原始记录与适用范围。'));
+  const boundary = teamDetailCard('评价边界', '该视图展示的是当前周期、组织范围内的 CMMI 3.0 PA 证据映射与初筛信号，不构成正式 CMMI 认证、成熟度等级或过程域能力评级。', 'yellow');
+  content.replaceChildren(summary, requirementsSection, gapsSection, boundary);
+  if (!dialog.open) dialog.showModal();
 }
 
 function renderPracticeAreaMatrix(parent, domains) {
@@ -161,7 +249,9 @@ function renderGovernanceVisual(source, text) {
   const title = document.createElement('div');
   const heading = document.createElement('h3'); heading.textContent = isOrganization ? 'CMMI 3.0 组织级证据指挥板' : 'CMMI 3.0 团队级 PA 证据指挥板';
   const target = source.target_maturity_level || 3;
-  const subheading = document.createElement('p'); subheading.textContent = `组织目标：CMMI ${target} 级。下方百分比表示该目标映射要求中已有可验证证据的覆盖率，不构成正式认证或成熟度评级。`;
+  const scopedProjects = source.scope_projects || [];
+  const scopeLabel = scopedProjects.length ? `评估范围：${scopedProjects.join('、')}。` : '评估范围：全组织。';
+  const subheading = document.createElement('p'); subheading.textContent = `${scopeLabel}组织目标：CMMI ${target} 级。下方百分比表示该目标映射要求中已有可验证证据的覆盖率，不构成正式认证或成熟度评级。`;
   const domains = document.createElement('div'); domains.className = 'domain-chips';
   practiceAreas.forEach((domain) => { const chip = document.createElement('span'); chip.textContent = `${domain.code} ${domain.name}`; domains.append(chip); });
   title.append(heading, subheading, domains);
@@ -301,7 +391,7 @@ async function loadSnapshot() {
   const scope = { grain: state.grain, dimension: state.dimension, period: state.period };
   document.querySelector('#cmmi-status').textContent = '正在读取当前范围的最近评估快照…';
   const [response, targetResponse] = await Promise.all([
-    fetch(`/api/meetings/cmmi-assessment?${new URLSearchParams(scope)}`),
+    fetch(`/api/meetings/cmmi-assessment?${cmmiScopeParams(scope)}`),
     fetch('/api/admin/cmmi-target'),
   ]);
   if (!response.ok || !targetResponse.ok) throw new Error('CMMI 评估快照或目标配置加载失败');
@@ -310,7 +400,7 @@ async function loadSnapshot() {
   const snapshot = (await response.json()).snapshot;
   const snapshotTarget = Number(snapshot?.source_metrics?.target_maturity_level);
   if (snapshot && snapshotTarget === Number(target.target_level)) { applyContextSummary(snapshot.source_metrics || {}); renderSnapshot(snapshot); return; }
-  const preview = await fetch(`/api/meetings/cmmi-assessment/context?${new URLSearchParams(scope)}`);
+  const preview = await fetch(`/api/meetings/cmmi-assessment/context?${cmmiScopeParams(scope)}`);
   if (!preview.ok) throw new Error('CMMI PA 证据预览加载失败');
   const source = (await preview.json()).context;
   applyContextSummary(source);
@@ -333,7 +423,7 @@ async function load() {
 }
 
 async function restoreBatch() {
-  const response = await fetch(`/api/meetings/cmmi-assessment/batches/latest?${new URLSearchParams({ grain: state.grain, dimension: state.dimension })}`);
+  const response = await fetch(`/api/meetings/cmmi-assessment/batches/latest?${cmmiScopeParams({ grain: state.grain, dimension: state.dimension })}`);
   if (!response.ok) return;
   const batch = (await response.json()).batch;
   if (!batch) return;
@@ -363,7 +453,7 @@ async function refresh() {
   button.disabled = true; button.textContent = '正在建立全周期队列…';
   document.querySelector('#cmmi-status').textContent = `正在提交全部${grainLabel}周期的 CMMI 3.0 PA 初筛任务。完成后可直接切换任意${grainLabel}周期查看快照。`;
   try {
-    const response = await fetch('/api/meetings/cmmi-assessment/refresh', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ grain: state.grain, dimension: state.dimension, period: state.period, refresh_scope: 'grain' }) });
+    const response = await fetch('/api/meetings/cmmi-assessment/refresh', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ grain: state.grain, dimension: state.dimension, period: state.period, projects: state.projects, refresh_scope: 'grain' }) });
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.error || 'CMMI 评估任务提交失败');
     state.batchId = payload.batch_id;
@@ -399,4 +489,8 @@ async function cancelBatch() {
 document.querySelectorAll('#grain-control button').forEach((button) => button.addEventListener('click', () => { document.querySelectorAll('#grain-control button').forEach((item) => item.classList.toggle('active', item === button)); state.grain = button.dataset.grain; state.period = ''; load().catch((error) => { document.querySelector('#cmmi-status').textContent = error.message; }); }));
 document.querySelector('#refresh-cmmi').addEventListener('click', refresh);
 document.querySelector('#cancel-cmmi').addEventListener('click', cancelBatch);
-load().catch((error) => { document.querySelector('#cmmi-status').textContent = error.message; });
+document.querySelector('#cmmi-scope-button').addEventListener('click', () => { renderScopeOptions(); document.querySelector('#cmmi-scope-dialog').showModal(); });
+document.querySelector('#cmmi-project-search').addEventListener('input', renderScopeOptions);
+document.querySelector('#cmmi-scope-clear').addEventListener('click', () => { state.projects = []; renderScopeOptions(); });
+document.querySelector('#cmmi-scope-apply').addEventListener('click', () => { renderScopeButton(); document.querySelector('#cmmi-scope-dialog').close(); loadSnapshot().then(restoreBatch).catch((error) => { document.querySelector('#cmmi-status').textContent = error.message; }); });
+Promise.all([loadScopeProjects(), load()]).catch((error) => { document.querySelector('#cmmi-status').textContent = error.message; });

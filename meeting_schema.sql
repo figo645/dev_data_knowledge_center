@@ -109,6 +109,14 @@ ALTER TABLE meeting_cmmi_assessment_jobs
 ALTER TABLE meeting_cmmi_assessment_jobs
     ADD CONSTRAINT meeting_cmmi_assessment_jobs_dimension_type_check
     CHECK (dimension_type IN ('team', 'project', 'organization'));
+-- A project-combination is a separate organization-level assessment scope.
+-- Persist it on jobs, batches and snapshots so a full-organization result is
+-- never reused for a selected project collection.
+ALTER TABLE meeting_cmmi_assessment_snapshots ADD COLUMN IF NOT EXISTS scope_projects jsonb NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE meeting_cmmi_assessment_jobs ADD COLUMN IF NOT EXISTS scope_projects jsonb NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE meeting_cmmi_assessment_batches ADD COLUMN IF NOT EXISTS scope_projects jsonb NOT NULL DEFAULT '[]'::jsonb;
+CREATE INDEX IF NOT EXISTS meeting_cmmi_assessment_scope_idx
+    ON meeting_cmmi_assessment_snapshots (time_grain, period_start, dimension_type, scope_projects, created_at DESC);
 ALTER TABLE meeting_records
     DROP CONSTRAINT IF EXISTS meeting_records_risk_score_check;
 ALTER TABLE meeting_records

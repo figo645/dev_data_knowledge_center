@@ -88,7 +88,16 @@
     const figure = document.createElement('figure'); figure.className = 'chat-bi-chart';
     figure.innerHTML = `<figcaption><strong>${escape(title)}</strong><span>${escape(summary)}</span></figcaption><div class="chat-bi-canvas" role="img" aria-label="${escape(title)}"></div>`;
     article.append(figure);
-    const chart = window.echarts.init(figure.querySelector('.chat-bi-canvas')); chart.setOption(option, { notMerge:true }); state.biCharts.push(chart);
+    let chart;
+    try {
+      chart = window.echarts.init(figure.querySelector('.chat-bi-canvas'));
+      chart.setOption(option, { notMerge:true }); state.biCharts.push(chart);
+    } catch (error) {
+      // A visual is supplementary evidence. One malformed optional chart must
+      // never discard the text answer, its facts, or any following charts.
+      chart?.dispose();
+      figure.remove(); console.warn(`ChatBI chart skipped: ${title}`, error);
+    }
   };
   const renderBiCharts = (article, facts) => {
     if (!Array.isArray(facts) || !facts.length || !window.echarts) return;
@@ -103,7 +112,7 @@
     }
     if (comparison?.teams?.length) {
       const rows = [...comparison.teams].sort((a, b) => numeric(a.throughput) - numeric(b.throughput));
-      addBiChart(article, '团队横向分布', { ...base, color:[t.cyan,t.coral], legend:{top:4,textStyle:{color:t.muted},data:['百人天吞吐量','百人天缺陷率']}, grid:{left:150,right:76,top:42,bottom:30,containLabel:true}, xAxis:[{type:'value',name:'吞吐量',nameTextStyle:{color:t.muted},axisLabel:{color:t.muted},splitLine:{lineStyle:{color:t.chartGrid}}},{type:'value',name:'缺陷率',position:'top',nameTextStyle:{color:t.muted},axisLabel:{color:t.muted},splitLine:{show:false}}], yAxis:{type:'category',data:rows.map((r)=>r.team),axisLabel:{color:t.text,width:130,overflow:'truncate'},axisLine:{show:false},axisTick:{show:false}}, series:[{name:'百人天吞吐量',type:'bar',barMaxWidth:16,data:rows.map((r)=>numeric(r.throughput)),itemStyle:{color:t.cyan}},{name:'百人天缺陷率',type:'bar',xAxisIndex:1,barMaxWidth:16,data:rows.map((r)=>numeric(r.defect_rate)),itemStyle:{color:t.coral}}], tooltip:{...base.tooltip,formatter:(params)=>{const row=rows[params[0].dataIndex];return `${row.team}<br>吞吐量：${numeric(row.throughput).toFixed(2)}<br>缺陷率：${numeric(row.defect_rate).toFixed(2)}<br>故事点：${numeric(row.story_points).toFixed(2)}`;}} }, `${comparison.period || '当前周期'} · 按吞吐量排序`);
+      addBiChart(article, '团队横向分布', { ...base, color:[t.cyan,t.coral], legend:{top:4,textStyle:{color:t.muted},data:['百人天吞吐量','百人天缺陷率']}, grid:{left:150,right:76,top:42,bottom:30,containLabel:true}, xAxis:[{type:'value',name:'吞吐量',nameTextStyle:{color:t.muted},axisLabel:{color:t.muted},splitLine:{lineStyle:{color:t.chartGrid}}},{type:'value',name:'缺陷率',position:'top',nameTextStyle:{color:t.muted},axisLabel:{color:t.muted},splitLine:{show:false}}], yAxis:{type:'category',data:rows.map((r)=>r.team),axisLabel:{color:t.text,width:130,overflow:'truncate'},axisLine:{show:false},axisTick:{show:false}}, series:[{name:'百人天吞吐量',type:'bar',barMaxWidth:16,data:rows.map((r)=>numeric(r.throughput)),itemStyle:{color:t.cyan}},{name:'百人天缺陷率',type:'bar',xAxisIndex:1,barMaxWidth:16,data:rows.map((r)=>numeric(r.defect_rate)),itemStyle:{color:t.coral}}], tooltip:{...base.tooltip,formatter:(params)=>{const row=rows[params?.[0]?.dataIndex];return row ? `${row.team}<br>吞吐量：${numeric(row.throughput).toFixed(2)}<br>缺陷率：${numeric(row.defect_rate).toFixed(2)}<br>故事点：${numeric(row.story_points).toFixed(2)}` : '暂无可用团队数据';}} }, `${comparison.period || '当前周期'} · 按吞吐量排序`);
     }
     if (people) {
       const summary = people.summary || {}; addBiChart(article, '人员与变动快照', { ...base, color:[t.cyan,'#d6a23a',t.coral], xAxis:{type:'category',data:['在岗','流入','流出'],axisLabel:{color:t.muted},axisLine:{lineStyle:{color:t.line}}}, yAxis:{type:'value',axisLabel:{color:t.muted},splitLine:{lineStyle:{color:t.chartGrid}}}, series:[{type:'bar',barMaxWidth:48,data:[numeric(summary.active_people),numeric(summary.inflow),numeric(summary.outflow)],label:{show:true,position:'top',color:t.text},itemStyle:{color:(p)=>[t.cyan,'#d6a23a',t.coral][p.dataIndex]}}] }, `${people.period || '当前周期'} 人员月度快照`);
@@ -112,8 +121,8 @@
       const rows = architects.architects.slice(0,10).reverse(); addBiChart(article, '架构师综合效率排名', { ...base, xAxis:{type:'value',axisLabel:{color:t.muted},splitLine:{lineStyle:{color:t.chartGrid}}}, yAxis:{type:'category',data:rows.map((r)=>r.architect),axisLabel:{color:t.text,width:110,overflow:'truncate'},axisLine:{show:false},axisTick:{show:false}}, series:[{type:'bar',data:rows.map((r)=>numeric(r.score)),itemStyle:{color:t.cyan},label:{show:true,position:'right',color:t.text}}] }, `${architects.period || '当前周期'} 前十名`);
     }
     if (glossary?.definitions?.length) {
-      const entries = glossary.definitions; const nodes = entries.flatMap((item, index)=>[{name:item.name,x:20,y:55+index*115,symbolSize:54,itemStyle:{color:index ? '#d6a23a' : t.cyan}},{name:'故事点与完成事项',x:245,y:55+index*115,symbolSize:42,itemStyle:{color:t.muted}}]);
-      const links = entries.map((item,index)=>({source:index*2,target:index*2+1,label:{show:true,formatter:'小百科公式'}}));
+      const entries = glossary.definitions; const nodes = entries.flatMap((item, index)=>[{id:`metric-${index}`,name:item.name,x:20,y:55+index*115,symbolSize:54,itemStyle:{color:index ? '#d6a23a' : t.cyan}},{id:`basis-${index}`,name:`完成口径 ${index+1}`,x:245,y:55+index*115,symbolSize:42,itemStyle:{color:t.muted}}]);
+      const links = entries.map((item,index)=>({source:`metric-${index}`,target:`basis-${index}`,label:{show:true,formatter:'小百科公式'}}));
       addBiChart(article, '指标小百科口径关系', { ...base, tooltip:{...base.tooltip,formatter:(p)=>p.dataType === 'node' ? p.name : p.data.label?.formatter}, series:[{type:'graph',layout:'none',roam:true,label:{show:true,color:t.text,fontSize:10},lineStyle:{color:t.line,width:2},edgeSymbol:['none','arrow'],data:nodes,links}] }, '定义与计算方法来自受管指标小百科');
       entries.forEach((item) => { if (!item.trend?.length) return; addBiChart(article, `${item.name} · 组织月度基线`, { ...base, color:[item.id === 'defect_rate' ? t.coral : t.cyan], xAxis:{type:'category',data:item.trend.map((row)=>row.period_label),axisLabel:{color:t.muted,hideOverlap:true},axisLine:{lineStyle:{color:t.line}}}, yAxis:{type:'value',axisLabel:{color:t.muted},splitLine:{lineStyle:{color:t.chartGrid}}}, series:[{name:item.name,type:'line',smooth:true,showSymbol:false,data:item.trend.map((row)=>numeric(row.value)),lineStyle:{width:2.5},areaStyle:{opacity:.12}}] }, `${item.standard} · ${item.source}`); });
     }
@@ -253,7 +262,7 @@
   }
   async function loadTaskOptions() { try { const response = await fetch('/api/stella-research/options'); const data = await response.json(); if (!response.ok) throw new Error(data.error || '无法读取范围选项'); state.taskOptions = data; fillTaskPeriods(); fillTaskScopeValues(); } catch (error) { byId('task-progress-label').textContent = error.message; } }
   function setWorkspace(mode) {
-    state.workspaceMode = mode; const qa = mode === 'qa'; const task = mode === 'task'; const importing = mode === 'import'; const activeConversation = state.conversations.find((item) => item.conversation_id === state.conversationId); byId('task-workspace').hidden = !task; byId('import-workspace').hidden = !importing; byId('research-messages').hidden = !qa; byId('research-form').hidden = !qa; byId('research-import-form').hidden = !importing; byId('workspace-kicker').textContent = task ? 'GOVERNANCE REPORT TASKS' : importing ? 'CONVERSATIONAL DATA IMPORT' : 'CONVERSATIONAL RESEARCH'; byId('research-title').textContent = task ? '生成可审计的治理报告' : importing ? '数据清洗与导入' : (activeConversation?.title || '直接提问，持续追问'); document.querySelectorAll('[data-workspace-mode]').forEach((button) => { const active = button.dataset.workspaceMode === mode; button.classList.toggle('active', active); button.setAttribute('aria-selected', String(active)); }); if (task) { loadTaskOptions(); refreshTasks(); } else stopTaskPolling(); }
+    state.workspaceMode = mode; const qa = mode === 'qa'; const task = mode === 'task'; const importing = mode === 'import'; const scheduling = mode === 'schedule'; const activeConversation = state.conversations.find((item) => item.conversation_id === state.conversationId); byId('task-workspace').hidden = !task; byId('schedule-workspace').hidden = !scheduling; byId('import-workspace').hidden = !importing; byId('research-messages').hidden = !qa; byId('research-form').hidden = !qa; byId('research-import-form').hidden = !importing; byId('workspace-kicker').textContent = task ? 'GOVERNANCE REPORT TASKS' : importing ? 'CONVERSATIONAL DATA IMPORT' : scheduling ? 'SCHEDULED PMO AUTOMATION' : 'CONVERSATIONAL RESEARCH'; byId('research-title').textContent = task ? '生成可审计的治理报告' : importing ? '数据清洗与导入' : scheduling ? '把治理提示词变成可执行计划' : (activeConversation?.title || '直接提问，持续追问'); document.querySelectorAll('[data-workspace-mode]').forEach((button) => { const active = button.dataset.workspaceMode === mode; button.classList.toggle('active', active); button.setAttribute('aria-selected', String(active)); }); if (task) { loadTaskOptions(); refreshTasks(); } else stopTaskPolling(); }
   function setExecution(mode) { state.executionMode = mode; document.querySelectorAll('[data-execution-mode]').forEach((button) => button.classList.toggle('active', button.dataset.executionMode === mode)); byId('task-mode-label').textContent = mode === 'llm' ? '模型专家增强编制' : '规则化正式编制'; byId('task-model-note').textContent = mode === 'llm' ? '采用当前管理后台的默认模型，任务完成后保留受控事实与报告快照' : '不调用大模型，按固定章节、受控事实与规则生成正式报告'; }
   async function submitTask(event) {
     event.preventDefault(); if (state.busy) return; state.busy = true; byId('task-submit').disabled = true; byId('task-submit').textContent = '已提交';
@@ -385,10 +394,25 @@
     catch (error) { importStatus(error.message, 'error'); button.disabled = false; }
   }
   byId('research-form').addEventListener('submit', submit);
+  byId('schedule-composer').addEventListener('submit', (event) => { event.preventDefault(); const prompt=byId('schedule-question').value.trim(); const status=byId('schedule-composer-status'); if (prompt.length < 8) { status.textContent='请至少描述 8 个字的定期 PMO 工作。'; return; } byId('research-schedule-prompt').value=prompt; byId('research-schedule-status').textContent=''; byId('research-schedule-dialog').showModal(); });
+  byId('research-schedule-cancel').addEventListener('click',()=>byId('research-schedule-dialog').close());
+  byId('research-schedule-form').addEventListener('submit', async (event) => { event.preventDefault(); const button=byId('research-schedule-submit'); const status=byId('research-schedule-status'); button.disabled=true; status.textContent='正在解析提示词并建立受控 API 组合…'; try { const response=await fetch('/api/stella-schedules',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client_id:state.clientId,title:byId('research-schedule-title').value.trim(),prompt:byId('research-schedule-prompt').value.trim(),start_at:byId('research-schedule-start-at').value,cadence:byId('research-schedule-cadence').value,execution_mode:byId('research-schedule-mode').value})}); const data=await response.json(); if(!response.ok) throw new Error(data.error||'无法创建定时任务'); const rule=data.rule_config?.interpretation; status.textContent=rule ? `已创建风险规则：${rule}。命中后自动同步到风险与行动中心。` : `已创建，锁定 ${data.plan.routes.length} 个事实适配器。`; byId('schedule-composer-status').textContent=rule ? '风险规则已创建；可在任务中心立即运行并查看风险与行动中心。' : '定时任务已创建；可在任务中心查看执行报告与日志。'; window.setTimeout(()=>byId('research-schedule-dialog').close(),1000); } catch(error) { status.textContent=error.message; } finally { button.disabled=false; } });
   question.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); submit(); } });
   byId('new-research').addEventListener('click', newConversation);
   document.querySelectorAll('[data-workspace-mode]').forEach((button) => button.addEventListener('click', () => setWorkspace(button.dataset.workspaceMode)));
   document.querySelectorAll('[data-execution-mode]').forEach((button) => button.addEventListener('click', () => setExecution(button.dataset.executionMode)));
+  document.querySelectorAll('[data-schedule-action]').forEach((button) => button.addEventListener('click', () => {
+    const action = button.dataset.scheduleAction;
+    document.querySelectorAll('[data-schedule-action]').forEach((item) => item.classList.toggle('active', item === button));
+    const prompts = {
+      compose: '项目集百人天吞吐量低于 20 视为风险，并将命中的候选事项同步到风险与行动中心。',
+      run: '每周汇总全部项目集的交付、质量、风险与行动闭环，突出需要 PMO 决策的事项。',
+      audit: '每日扫描研发效能、会议治理、运维、DevOps 与发布治理信号，生成候选事项并保留执行报告与日志。',
+    };
+    byId('schedule-question').value = prompts[action] || '';
+    byId('schedule-question').focus();
+    byId('schedule-composer-status').textContent = action === 'compose' ? '已填入风险规则示例；可直接发送，或按你的阈值修改。' : '已填入可执行提示词；可直接发送后设置首次执行时间和频率。';
+  }));
   document.querySelectorAll('[data-report-type]').forEach((button) => button.addEventListener('click', () => { state.reportType = button.dataset.reportType; document.querySelectorAll('[data-report-type]').forEach((item) => item.classList.toggle('active', item === button)); if (state.reportType === 'annual_project_management_report') { byId('task-grain').value = 'year'; fillTaskPeriods(); } }));
   byId('task-scope-kind').addEventListener('change', fillTaskScopeValues);
   byId('task-grain').addEventListener('change', fillTaskPeriods);
@@ -403,5 +427,8 @@
   byId('research-import-preview').addEventListener('click', previewImport);
   byId('research-import-confirm').addEventListener('click', confirmImport);
   window.addEventListener('resize', () => state.biCharts.forEach((chart) => chart.resize()));
-  state.clientId = makeClientId(); setExecution('algorithm'); renderMessages([]); refreshConversations();
+  state.clientId = makeClientId(); setExecution('algorithm');
+  const requestedWorkspace = new URLSearchParams(window.location.search).get('workspace');
+  setWorkspace(['qa','task','import','schedule'].includes(requestedWorkspace) ? requestedWorkspace : 'qa');
+  renderMessages([]); refreshConversations();
 })();

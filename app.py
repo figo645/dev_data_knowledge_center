@@ -10,8 +10,9 @@ import threading
 import time
 import uuid
 import re
+from datetime import datetime, timedelta
 from queue import Queue
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 import pandas as pd
@@ -27,7 +28,7 @@ app.config['MAX_CONTENT_LENGTH'] = 15 * 1024 * 1024
 @app.after_request
 def refresh_retrospective_frontend(response):
     """Keep the wizard script fresh while the local Flask service is iterated."""
-    if request.path in {'/static/retrospectives.js', '/static/stella_research.js', '/static/stella_research.css', '/static/dashboard.js', '/static/dashboard.css'}:
+    if request.path in {'/static/retrospectives.js', '/static/stella_research.js', '/static/stella_research.css', '/static/scheduled_tasks.js', '/static/scheduled_tasks.css', '/static/dashboard.js', '/static/dashboard.css'}:
         response.cache_control.no_cache = True
         response.cache_control.must_revalidate = True
     return response
@@ -96,6 +97,17 @@ AI_CAPABILITY_SETTING = 'ai_capability_mode'
 PRESENTATION_MASK_COOKIE = 'stella_presentation_mask'
 PRESENTATION_MASK_TTL_SECONDS = 60 * 60 * 24 * 30
 PRESENTATION_BRAND_PATTERN = re.compile(r'沃尔沃|volvo', re.IGNORECASE)
+PRESENTATION_IDENTITY_CACHE_TTL_SECONDS = 60
+PRESENTATION_IDENTITY_CACHE = {'expires_at': 0.0, 'replacements': ()}
+PRESENTATION_IDENTITY_LOCK = threading.Lock()
+PRESENTATION_IDENTITY_EXCLUSIONS = {
+    '', '全部', '组织范围', '未映射 SA', '未映射', '未分配交付团队', '未指定交付团队',
+    '未填写团队', '未知', '--', 'n/a', 'na', 'null',
+}
+PRESENTATION_TEAM_KEYS = {'team', 'teams', 'delivery_team', 'source_team', 'submit_team', 'team_name'}
+PRESENTATION_PERSON_KEYS = {'person', 'people', 'architect', 'architects', 'sa_name', 'assignee_name', 'assignees',
+                            'display_name', 'employee_name', 'owner_name', 'responsible_person', 'owner', 'assignee',
+                            'operator', 'responsible', 'employee', 'stakeholder'}
 WORKFLOW_CATALOG = [
     {'id':'delivery_efficiency_insight','title':'交付效能智能解读','summary':'以当前图表范围为输入，生成基于指标的可验证解读。','trigger':'图表角落的智能解读按钮','nodes':[
         {'id':'metric_snapshot','title':'指标快照','settings':'读取当前筛选范围、吞吐量、缺陷率与排名。'},
@@ -543,17 +555,189 @@ def presentation_masking_enabled():
     """Return the current browser's display-only masking preference."""
     return request.cookies.get(PRESENTATION_MASK_COOKIE) == '1'
 
-def mask_presentation_text(value):
-    return PRESENTATION_BRAND_PATTERN.sub('***', str(value))
+
+def presentation_identity_replacements():
+    """Return stable display-only aliases for known teams and people.
+
+    The lookup is intentionally used only after a response has been produced.
+    No source table, API request, metric key, or calculation is modified.
+    """
+    now = time.monotonic()
+    if now < PRESENTATION_IDENTITY_CACHE['expires_at']:
+        return PRESENTATION_IDENTITY_CACHE['replacements']
+    with PRESENTATION_IDENTITY_LOCK:
+        if now < PRESENTATION_IDENTITY_CACHE['expires_at']:
+            return PRESENTATION_IDENTITY_CACHE['replacements']
+        def values(sql):
+            try:
+                return {str(row.get('value') or '').strip() for row in query(sql)}
+            except Exception:
+                return set()
+        teams = set().union(
+            values("SELECT DISTINCT dimension_value AS value FROM metric_eav WHERE dimension_type='team'"),
+            values("SELECT DISTINCT delivery_team AS value FROM jira_issues"),
+            values("SELECT DISTINCT delivery_team AS value FROM workforce_assignments"),
+            values("SELECT DISTINCT delivery_team AS value FROM sa_team_assignments"),
+        )
+        people = set().union(
+            values("SELECT DISTINCT display_name AS value FROM workforce_people"),
+            values("SELECT DISTINCT sa_name AS value FROM sa_team_assignments"),
+            values("SELECT DISTINCT entity_name AS value FROM sa_metric_eav WHERE entity_type='architect'"),
+        )
+        replacements = []
+        for kind, entries, label in (('team', teams, '交付团队'), ('person', people, '成员')):
+            for entry in entries:
+                normalized = str(entry).strip()
+                if normalized.lower() in PRESENTATION_IDENTITY_EXCLUSIONS or len(normalized) < 2:
+                    continue
+                digest = hashlib.sha256(f'{kind}:{normalized}'.encode('utf-8')).hexdigest()[:6].upper()
+                replacements.append((normalized, f'{label}-{digest}'))
+        # Longest match first prevents a short member/team name from partially
+        # replacing a longer one in a page response.
+        result = tuple(sorted(set(replacements), key=lambda item: len(item[0]), reverse=True))
+        PRESENTATION_IDENTITY_CACHE.update({'expires_at': now + PRESENTATION_IDENTITY_CACHE_TTL_SECONDS, 'replacements': result})
+        return result
+
+
+def presentation_identity_alias(kind, value):
+    normalized = str(value or '').strip()
+    if normalized.lower() in PRESENTATION_IDENTITY_EXCLUSIONS or len(normalized) < 2:
+        return ''
+    digest = hashlib.sha256(f'{kind}:{normalized}'.encode('utf-8')).hexdigest()[:6].upper()
+    return f'{"交付团队" if kind == "team" else "成员"}-{digest}'
+
+
+def presentation_identity_original(value, replacements=None):
+    """Resolve a display-only alias back to its server-side identity.
+
+    Masked API responses deliberately contain aliases, which a browser may
+    subsequently send back in a team/person filter or a drill-down link.  The
+    underlying queries must always receive the original value; otherwise a
+    masked label is treated as a new, non-existent team and the time-range
+    result appears to disappear.  This reverse lookup stays on the server and
+    never exposes the original identity to the browser.
+    """
+    candidate = str(value or '').strip()
+    if not candidate:
+        return candidate
+    aliases = presentation_identity_replacements() if replacements is None else replacements
+    return next((original for original, alias in aliases if alias == candidate), candidate)
+
+
+@app.before_request
+def resolve_presentation_aliases_in_query_string():
+    """Accept masked display aliases in URL filters and chart drill-downs.
+
+    The UI can safely keep using the labels it received from a masked API.  At
+    the request boundary they are converted to their original database values
+    before any endpoint reads ``request.args``.  Dates, metric keys and item
+    IDs are unchanged.
+    """
+    if not presentation_masking_enabled() or not request.query_string:
+        return None
+    replacements = presentation_identity_replacements()
+    aliases = {alias: original for original, alias in replacements}
+    if not aliases:
+        return None
+    original_pairs = parse_qsl(request.query_string.decode('utf-8'), keep_blank_values=True)
+    normalized_pairs = [(key, aliases.get(value, value)) for key, value in original_pairs]
+    if normalized_pairs != original_pairs:
+        query_string = urlencode(normalized_pairs, doseq=True)
+        request.environ['QUERY_STRING'] = query_string
+        request.query_string = query_string.encode('utf-8')
+        # Werkzeug evaluates ``args`` lazily.  Deleting a pre-existing cached
+        # value also keeps this robust if an earlier extension inspected it.
+        request.__dict__.pop('args', None)
+    return None
+
+
+def presentation_payload_replacements(payload):
+    """Discover identity values in the outgoing JSON itself as a safe fallback.
+
+    This covers screens such as workforce and risk actions even if a newly
+    imported team/person is not yet present in the small identity cache.
+    """
+    found = []
+    def add(kind, value):
+        if isinstance(value, str):
+            alias = presentation_identity_alias(kind, value)
+            if alias: found.append((value.strip(), alias))
+        elif isinstance(value, list):
+            for item in value: add(kind, item)
+    def visit(value, parent_key=''):
+        if isinstance(value, list):
+            for item in value: visit(item, parent_key)
+        elif isinstance(value, dict):
+            entity_type = str(value.get('entity_type') or '').lower()
+            if entity_type in {'team', 'architect'} and isinstance(value.get('entity_name'), str):
+                add('team' if entity_type == 'team' else 'person', value['entity_name'])
+            for key, item in value.items():
+                lowered = str(key).lower()
+                if lowered in PRESENTATION_TEAM_KEYS: add('team', item)
+                if lowered in PRESENTATION_PERSON_KEYS: add('person', item)
+                visit(item, lowered)
+    visit(payload)
+    return tuple(sorted(set(found), key=lambda item: len(item[0]), reverse=True))
+
+
+def mask_presentation_text(value, replacements=None):
+    masked = PRESENTATION_BRAND_PATTERN.sub('***', str(value))
+    # Flask's default JSON serializer uses ASCII escapes for Chinese text.
+    # The browser decodes those escapes after receiving the response, so mask
+    # their serialized form too; otherwise an API response can bypass a
+    # perfectly valid Unicode replacement list.
+    masked = masked.replace(json.dumps('沃尔沃', ensure_ascii=True)[1:-1], '***')
+    aliases = presentation_identity_replacements() if replacements is None else replacements
+    for original, alias in aliases:
+        masked = masked.replace(original, alias)
+        escaped_original = json.dumps(original, ensure_ascii=True)[1:-1]
+        if escaped_original != original:
+            masked = masked.replace(escaped_original, json.dumps(alias, ensure_ascii=True)[1:-1])
+    return masked
 
 @app.after_request
 def apply_presentation_masking(response):
-    """Mask brand terms in HTML/JSON only; source data and streams are untouched."""
-    if not presentation_masking_enabled() or response.is_streamed:
+    """Mask display responses only; source data and calculations stay untouched."""
+    if not presentation_masking_enabled():
+        return response
+    # A response is specific to this browser preference.  Never let a raw
+    # response cached before the switch was enabled reappear in a later view.
+    response.cache_control.no_store = True
+    response.cache_control.no_cache = True
+    response.vary.add('Cookie')
+    if response.is_streamed:
+        if response.mimetype != 'text/event-stream':
+            return response
+        replacements = presentation_identity_replacements()
+        source = response.response
+        def masked_stream():
+            pending = ''
+            for chunk in source:
+                pending += chunk.decode('utf-8') if isinstance(chunk, bytes) else str(chunk)
+                # A transport chunk can stop in the middle of an SSE event.
+                # Hold only until that event boundary, then mask the whole
+                # event so an identity split between chunks cannot escape.
+                while '\n\n' in pending:
+                    event, pending = pending.split('\n\n', 1)
+                    yield mask_presentation_text(f'{event}\n\n', replacements)
+            if pending:
+                yield mask_presentation_text(pending, replacements)
+        response.response = stream_with_context(masked_stream())
         return response
     if response.mimetype not in {'text/html', 'application/json'}:
         return response
-    response.set_data(mask_presentation_text(response.get_data(as_text=True)))
+    raw = response.get_data(as_text=True)
+    replacements = presentation_identity_replacements()
+    if response.mimetype == 'application/json':
+        try:
+            # Cached aliases are canonical. Dynamic inspection protects a
+            # just-imported identity without changing an existing alias.
+            dynamic = dict(presentation_payload_replacements(json.loads(raw)))
+            dynamic.update(dict(replacements))
+            replacements = tuple(sorted(dynamic.items(), key=lambda item: len(item[0]), reverse=True))
+        except (TypeError, ValueError):
+            pass
+    response.set_data(mask_presentation_text(raw, replacements))
     return response
 
 EVIDENCE_COLUMNS = {
@@ -1182,6 +1366,10 @@ def knowledge_graph():
 def stella_research():
     return render_template('stella_research.html')
 
+@app.get('/scheduled-tasks')
+def scheduled_tasks():
+    return render_template('scheduled_tasks.html')
+
 @app.get('/ops-tickets')
 def ops_tickets():
     return render_template('ops_tickets.html')
@@ -1202,6 +1390,13 @@ def _number(value):
 
 def governance_dimensions(candidate):
     source, scope = candidate['source'], candidate['scope']
+    if candidate.get('dimension_type') == 'team':
+        return {'project':'', 'delivery_team':scope}
+    if candidate.get('dimension_type') == 'project':
+        return {'project':scope, 'delivery_team':''}
+    if source == '自定义风险规则':
+        return {'project': scope if candidate.get('dimension_type') == 'project' else '',
+                'delivery_team': scope if candidate.get('dimension_type') == 'team' else ''}
     return {'project': scope if source in {'研发效能','DevOps 工单'} else '',
             'delivery_team': scope if source in {'会议治理','发布治理'} else ''}
 
@@ -1235,8 +1430,9 @@ def governance_action_items(candidates):
         CASE item.severity WHEN 'risk' THEN 0 ELSE 1 END,item.updated_at DESC""")
     for row in rows:
         row['status_label'] = GOVERNANCE_STATUS.get(row['governance_status'], row['governance_status'])
-        row['href'] = {'研发效能':'/delivery-efficiency', '会议治理':'/meetings', '运维工单':'/ops-tickets',
+        row['href'] = {'研发效能':'/delivery-efficiency', '自定义风险规则':'/delivery-efficiency', '会议治理':'/meetings', '运维工单':'/ops-tickets',
                        'DevOps 工单':'/devops-tickets', '发布治理':'/cab-releases'}.get(row['source'], '/pmo-command')
+        row['risk_category'] = 'operations' if row['source'] in {'运维工单','DevOps 工单'} else 'delivery'
     return rows
 
 def governance_assignees():
@@ -1245,8 +1441,12 @@ def governance_assignees():
       WHERE account.account_status='active' ORDER BY person.display_name,person.employee_id""")
 
 def governance_available_periods():
-    return [row['period'] for row in query("""SELECT to_char(period_start,'YYYY-MM') AS period
-      FROM metric_eav WHERE time_grain='month' AND dimension_type='all' GROUP BY period_start ORDER BY period_start""")]
+    return [row['period'] for row in query("""SELECT period FROM (
+      SELECT to_char(period_start,'YYYY-MM') AS period FROM metric_eav
+        WHERE time_grain='month' AND dimension_type='all'
+      UNION
+      SELECT to_char(greatest(last_seen_at,updated_at),'YYYY-MM') AS period FROM governance_action_items
+    ) timeline WHERE period IS NOT NULL ORDER BY period""")]
 
 def governance_time_window():
     periods = governance_available_periods()
@@ -1257,6 +1457,42 @@ def governance_time_window():
     if end not in periods: end = latest
     if start > end: start, end = end, start
     return start, end, periods
+
+def governance_action_trends(start, end):
+    """Return daily new and cumulative governance-action counts by risk domain."""
+    if not start or not end:
+        return {'delivery':[], 'operations':[]}
+    project = request.args.get('project','').strip(); team = request.args.get('team','').strip()
+    assignee = request.args.get('assignee','').strip(); status = request.args.get('status','').strip()
+    status = next((code for code, label in GOVERNANCE_STATUS.items() if status == label), status)
+    clauses = []
+    if project: clauses.append(f"coalesce(item.project,'')={sql_lit(project)}")
+    if team: clauses.append(f"coalesce(item.delivery_team,'')={sql_lit(team)}")
+    if assignee: clauses.append(f"coalesce(person.display_name,'')={sql_lit(assignee)}")
+    if status: clauses.append(f"item.governance_status={sql_lit(status)}")
+    where = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
+    rows = query(f"""WITH calendar AS (
+      SELECT day::date AS day FROM generate_series({sql_lit(start + '-01')}::date,
+        ({sql_lit(end + '-01')}::date + interval '1 month' - interval '1 day')::date, interval '1 day') AS day
+    ), domains(domain) AS (VALUES ('delivery'),('operations')), daily AS (
+      SELECT date_trunc('day',item.created_at)::date AS day,
+        CASE WHEN item.source IN ('运维工单','DevOps 工单') THEN 'operations' ELSE 'delivery' END AS domain,
+        count(*)::int AS new_count
+      FROM governance_action_items item LEFT JOIN workforce_people person ON person.employee_id=item.assignee_employee_id
+      {where} GROUP BY 1,2
+    ), series AS (
+      SELECT calendar.day,domains.domain,coalesce(daily.new_count,0)::int AS new_count
+      FROM calendar CROSS JOIN domains LEFT JOIN daily ON daily.day=calendar.day AND daily.domain=domains.domain
+    ) SELECT to_char(day,'YYYY-MM-DD') AS day,domain,new_count,
+      sum(new_count) OVER (PARTITION BY domain ORDER BY day)::int AS cumulative_count
+      FROM series ORDER BY day,domain""")
+    result = {'delivery':[], 'operations':[]}
+    for row in rows:
+        domain = row.get('domain')
+        if domain in result:
+            result[domain].append({'day':row['day'], 'new_count':int(row.get('new_count') or 0),
+                                   'cumulative_count':int(row.get('cumulative_count') or 0)})
+    return result
 
 def pmo_signal_data():
     """Read-only governance signals assembled from the existing evidence layers.
@@ -1325,7 +1561,6 @@ def pmo_signal_data():
       max(metric_value) FILTER (WHERE metric_key='overdue_count') AS overdue_count,
       max(metric_value) FILTER (WHERE metric_key='active_count') AS active_count
       FROM ops_ticket_eav, periods WHERE time_grain='month' AND dimension_type='resolution_group' AND period_start=periods.ops GROUP BY dimension_value
-      HAVING max(metric_value) FILTER (WHERE metric_key='overdue_count') > 0
     ), devops_projects AS (SELECT dimension_value AS name,
       max(metric_value) FILTER (WHERE metric_key='ticket_count') AS ticket_count,
       max(metric_value) FILTER (WHERE metric_key='active_count') AS active_count,
@@ -1353,14 +1588,23 @@ def pmo_signal_data():
     devops_projects = json.loads(raw.get('devops_projects') or '[]')
     release_teams = json.loads(raw.get('release_teams') or '[]')
 
+    delivery_teams = query("""WITH latest AS (SELECT max(period_start) AS period_start FROM metric_eav
+      WHERE time_grain='month' AND dimension_type='team')
+      SELECT dimension_value AS name,max(metric_value) FILTER (WHERE metric_key='throughput_per_100_story_points') AS throughput,
+        max(metric_value) FILTER (WHERE metric_key='defect_rate_per_100_story_points') AS defect_rate,
+        max(metric_value) FILTER (WHERE metric_key='delivery_completed_story_points') AS story_points,
+        max(metric_value) FILTER (WHERE metric_key='delivery_completed_count') AS completed_count
+      FROM metric_eav delivery CROSS JOIN latest WHERE delivery.time_grain='month' AND delivery.dimension_type='team' AND delivery.period_start=latest.period_start
+      GROUP BY delivery.dimension_value ORDER BY defect_rate DESC NULLS LAST""")
+
     candidates = []
-    nonzero_defects = [_number(item.get('defect_rate')) for item in projects if _number(item.get('defect_rate')) > 0]
+    nonzero_defects = [_number(item.get('defect_rate')) for item in delivery_teams if _number(item.get('defect_rate')) > 0]
     defect_baseline = sum(nonzero_defects) / len(nonzero_defects) if nonzero_defects else 0
-    for row in projects:
+    for row in delivery_teams:
         rate = _number(row.get('defect_rate'))
         if rate > 0 and rate >= max(10, defect_baseline * 1.35):
-            candidates.append({'id':f"delivery:{row['name']}", 'severity':'attention', 'source':'研发效能', 'scope':row['name'],
-                'title':'缺陷率高于当前项目集基准', 'facts':f"缺陷率 {rate:.2f}；完成故事点 {_number(row.get('story_points')):.0f}。",
+            candidates.append({'id':f"delivery_team:{row['name']}", 'severity':'attention', 'source':'研发效能', 'scope':row['name'], 'dimension_type':'team',
+                'title':'交付团队缺陷率高于团队基准', 'facts':f"缺陷率 {rate:.2f}；完成故事点 {_number(row.get('story_points')):.0f}。",
                 'hypothesis':'需结合缺陷关闭口径、版本节奏与需求变更核查质量压力来源。', 'next_step':'复核高缺陷事项与最近发布、需求变更的关联。', 'href':'/delivery-efficiency', 'status':'待判断'})
     for row in meeting_teams:
         compliance = _number(row.get('compliance_rate'))
@@ -1386,7 +1630,7 @@ def pmo_signal_data():
             'hypothesis':'可能需要补齐发布准入材料、审批意见或窗口协调信息。', 'next_step':'检查 CAB 审批意见，并明确下一次提交前的补证责任。', 'href':'/cab-releases', 'status':'待派发'})
     priority = {'risk': 0, 'attention': 1}
     candidates.sort(key=lambda item: (priority.get(item['severity'], 2), item['source'], item['scope']))
-    result = {'periods':periods, 'projects':projects, 'meeting_teams':meeting_teams, 'candidates':candidates,
+    result = {'periods':periods, 'projects':projects, 'delivery_teams':delivery_teams, 'meeting_teams':meeting_teams, 'ops_groups':ops_groups, 'candidates':candidates,
               'notice':'所有事项均为跨系统事实信号形成的治理候选项；需由 PMO 或责任人判断、派发和验证后才可关闭。'}
     with PMO_SIGNAL_CACHE_LOCK:
         PMO_SIGNAL_CACHE.update({'created_at': time.monotonic(), 'value': result})
@@ -1404,10 +1648,32 @@ def pmo_command_data():
     items = governance_action_items(signals['candidates'])
     filters = governance_filters(items)
     items = filter_governance_items(items)
+    def queue_rows(rows, source):
+        # A governance item remains relevant until the PMO closes it.  Include
+        # its persisted scope even if the newest source snapshot no longer has
+        # that member, otherwise Risk & Action and the command centre diverge.
+        known = {row.get('name') for row in rows}
+        sources = {source} if isinstance(source, str) else set(source)
+        rows = list(rows) + [{'name':item['source_scope']} for item in items
+                             if item.get('source') in sources and item.get('source_scope') and item['source_scope'] not in known]
+        queue = []
+        for row in rows:
+            scoped = [item for item in items if item.get('source') in sources and item.get('source_scope') == row.get('name')]
+            queue.append({**row, 'queue_count':len(scoped),
+                'risk_count':sum(1 for item in scoped if item.get('severity') == 'risk'),
+                'attention_count':sum(1 for item in scoped if item.get('severity') == 'attention'),
+                'queue_items':[{
+                    'item_id':item.get('item_id'), 'title':item.get('title'), 'severity':item.get('severity'),
+                    'status_label':item.get('status_label'), 'facts':item.get('facts'), 'next_step':item.get('next_step')
+                } for item in scoped]})
+        return queue
+    delivery_queue = queue_rows(signals.get('delivery_teams') or signals.get('projects', []), {'研发效能','自定义风险规则'})
+    operations_queue = queue_rows(signals.get('ops_groups', []), '运维工单')
     return jsonify({'periods':signals['periods'], 'available_periods':available_periods, 'selected_range':{'start':start,'end':end}, 'projects':projects[:12],
-        'candidate_preview':items[:6], 'filters':filters, 'summary':{'project_count':len(projects), 'attention_count':len(items),
+        'delivery_queue':delivery_queue, 'operations_queue':operations_queue, 'candidate_preview':items[:6], 'filters':filters, 'summary':{'project_count':len(projects), 'operations_team_count':len(operations_queue), 'attention_count':len(items),
         'risk_count':sum(1 for item in items if item['severity']=='risk'),
-        'meeting_count':sum(_number(item.get('meeting_count')) for item in signals['meeting_teams'])}, 'notice':signals['notice']})
+        'meeting_count':sum(_number(item.get('meeting_count')) for item in signals['meeting_teams'])},
+        'governance_trends':governance_action_trends(start, end), 'notice':signals['notice']})
 
 @app.get('/api/risk-actions')
 def risk_action_data():
@@ -1435,10 +1701,33 @@ def organization_dimension_options():
 def filter_governance_items(items):
     project = request.args.get('project','').strip(); team = request.args.get('team','').strip()
     assignee = request.args.get('assignee','').strip(); status = request.args.get('status','').strip()
+    source = request.args.get('source','').strip(); scope = request.args.get('scope','').strip()
+    item_ids = {item_id for item_id in request.args.get('item_ids','').split(',') if re.fullmatch(r'gai_[a-z0-9]+', item_id)}
+    # The searchable datalist displays the Chinese governance label (for
+    # example “待研判”), while persistence uses the stable state code
+    # (“triage”).  Accept both forms so a UI selection and an API caller have
+    # the identical result.
+    status = next((code for code, label in GOVERNANCE_STATUS.items() if status == label), status)
+    start = request.args.get('start','').strip(); end = request.args.get('end','').strip()
+    start = start if re.fullmatch(r'\d{4}-\d{2}', start) else ''
+    end = end if re.fullmatch(r'\d{4}-\d{2}', end) else ''
+    if start and end and start > end: start, end = end, start
+    def lifecycle_period(item):
+        # A scan refreshes last_seen_at; a human decision refreshes updated_at.
+        # The most recent of the two is the month in which this governance item
+        # belongs in the PMO work queue.
+        values = [str(item.get(key) or '')[:7] for key in ('last_seen_at','updated_at')]
+        values = [value for value in values if re.fullmatch(r'\d{4}-\d{2}', value)]
+        return max(values) if values else ''
     return [item for item in items if (not project or item.get('project') == project)
             and (not team or item.get('delivery_team') == team)
             and (not assignee or item.get('assignee_name') == assignee)
-            and (not status or item.get('governance_status') == status)]
+            and (not status or item.get('governance_status') == status)
+            and (not start or lifecycle_period(item) >= start)
+            and (not end or lifecycle_period(item) <= end)
+            and (not source or item.get('source') == source)
+            and (not scope or item.get('source_scope') == scope)
+            and (not item_ids or item.get('item_id') in item_ids)]
 
 @app.post('/api/risk-actions/<item_id>/transition')
 def transition_governance_action(item_id):
@@ -2143,13 +2432,14 @@ def admin_presentation_masking():
     if request.method == 'GET':
         enabled = presentation_masking_enabled()
         return jsonify({'enabled': enabled,
-                        'notice': '当前浏览器正在以脱敏模式展示品牌名称。' if enabled else '当前浏览器展示原始页面文本。'})
+                        'notice': '当前浏览器正在以脱敏模式展示品牌、团队与人员名称。' if enabled else '当前浏览器展示原始页面文本。'})
     payload = request.get_json(silent=True) or {}
     if not isinstance(payload.get('enabled'), bool):
         return jsonify({'error':'enabled 必须为布尔值。'}), 400
     enabled = payload['enabled']
+    PRESENTATION_IDENTITY_CACHE.update({'expires_at': 0.0, 'replacements': ()})
     response = jsonify({'enabled': enabled,
-                        'notice': '脱敏模式已开启；刷新后的页面与图表数据会隐藏品牌名称。' if enabled else '脱敏模式已关闭；页面将恢复原始展示文本。'})
+                        'notice': '脱敏模式已开启；刷新后的页面与图表数据会隐藏品牌、团队与人员名称。' if enabled else '脱敏模式已关闭；页面将恢复原始展示文本。'})
     response.set_cookie(PRESENTATION_MASK_COOKIE, '1' if enabled else '0', max_age=PRESENTATION_MASK_TTL_SECONDS,
                         secure=request.is_secure, httponly=False, samesite='Lax', path='/')
     return response
@@ -2531,6 +2821,52 @@ STELLA_REPORT_TYPES = {
         'sections':['执行摘要','年度交付质量与趋势','风险、行动和复盘闭环','协作与过程治理','组织能力与 SA/团队观察','AI 治理与 Token 产出观察','下一年度治理重点','数据边界'],
     },
 }
+STELLA_SCHEDULE_CADENCES = {
+    'minutely': {'label':'每分钟', 'sql_interval':"interval '1 minute'"},
+    'hourly': {'label':'每小时', 'sql_interval':"interval '1 hour'"},
+    'daily': {'label':'每日', 'sql_interval':"interval '1 day'"},
+    'weekly': {'label':'每周', 'sql_interval':"interval '7 days'"},
+    'monthly': {'label':'每月', 'sql_interval':"interval '1 month'"},
+}
+STELLA_SCHEDULER_LOCK = threading.Lock()
+STELLA_SYSTEM_CLIENT_ID = 'system_governance'
+STELLA_SYSTEM_RISK_SCAN_ID = 'system_risk_action_scan'
+
+def ensure_system_risk_scan_task():
+    """Keep the existing risk-centre signal scan visible and schedulable.
+
+    This is deliberately a database-backed task rather than a UI-only card: its
+    reports and runs are auditable in exactly the same way as user-created work.
+    """
+    prompt = ('每日扫描风险与行动中心，按以下规则生成候选事项：\n'
+              '1. 交付质量偏离：项目集百人天缺陷率大于等于 10，且不低于当前项目集均值的 1.35 倍。\n'
+              '2. 会议治理覆盖缺口：交付团队会议合规观察低于 85%。\n'
+              '3. 运维逾期工单：解决组存在逾期工单。\n'
+              '4. 运行交付事项：项目集存在高优先级 DevOps 工单，或处理中事项不少于 3 个。\n'
+              '5. 发布审批阻塞：提交团队存在被拒绝或待审批的发布记录。\n'
+              '命中后同步到风险与行动中心，并保留 PMO 已维护的责任人、状态与治理历史。')
+    script = "const signals = await stella.facts.collect(['delivery','meetings','ops','devops','releases']);\nconst candidates = [projects.defectRate >= 10 && projects.defectRate >= baseline * 1.35, meetingTeams.complianceRate < 85, opsGroups.overdueCount > 0, devops.criticalCount > 0 || devops.activeCount >= 3, releases.rejectedCount > 0 || releases.pendingCount > 0];\nawait stella.governance.syncCandidates(candidates);"
+    plan = {
+        'version':'v1', 'compiler':'stella system governance', 'task_kind':'risk_scan',
+        'routes':['统一交付指标 EAV','会议治理 EAV','运维工单 EAV','DevOps 工单 EAV','发布治理 EAV'],
+        'steps':[{'adapter':'governance_signal_scan','purpose':'生成并同步跨系统治理候选事项'}], 'script':script,
+        'boundary':'系统扫描只读取已注册证据并同步候选事项；不会改写 PMO 已维护的治理状态、责任人或历史。'
+    }
+    rules = {'version':'v1', 'rules':[
+        {'name':'交付质量偏离', 'condition':'项目集百人天缺陷率大于等于 10，且不低于当前项目集均值的 1.35 倍', 'source':'研发效能 EAV'},
+        {'name':'会议治理覆盖缺口', 'condition':'交付团队会议合规观察低于 85%', 'source':'会议治理 EAV'},
+        {'name':'运维逾期工单', 'condition':'解决组存在逾期工单', 'source':'运维工单 EAV'},
+        {'name':'运行交付事项', 'condition':'项目集存在高优先级 DevOps 工单，或处理中事项不少于 3 个', 'source':'DevOps 工单 EAV'},
+        {'name':'发布审批阻塞', 'condition':'提交团队存在被拒绝或待审批的发布记录', 'source':'发布治理 EAV'},
+    ]}
+    query(f"""INSERT INTO stella_scheduled_tasks
+      (schedule_id,client_id,title,prompt,execution_mode,cadence,api_plan,task_kind,system_managed,rule_config,active,next_run_at)
+      VALUES ({sql_lit(STELLA_SYSTEM_RISK_SCAN_ID)},{sql_lit(STELLA_SYSTEM_CLIENT_ID)},'风险与行动中心 · 跨系统信号扫描',
+      {sql_lit(prompt)},
+      'algorithm','daily',{sql_lit(json.dumps(plan,ensure_ascii=False))}::jsonb,'risk_scan',true,{sql_lit(json.dumps(rules,ensure_ascii=False))}::jsonb,true,now())
+      ON CONFLICT (schedule_id) DO UPDATE SET system_managed=true,task_kind='risk_scan',
+      prompt=CASE WHEN stella_scheduled_tasks.prompt LIKE '扫描研发效能、会议治理、运维工单%' THEN EXCLUDED.prompt ELSE stella_scheduled_tasks.prompt END,
+      api_plan=EXCLUDED.api_plan,rule_config=EXCLUDED.rule_config,updated_at=now()""")
 
 def ensure_stella_memory_storage():
     """Apply the small additive migration for persisted Stella conversations."""
@@ -2561,6 +2897,23 @@ def ensure_stella_memory_storage():
           error_message text, created_at timestamptz NOT NULL DEFAULT now(), completed_at timestamptz)""")
         query("""CREATE INDEX IF NOT EXISTS stella_report_tasks_client_idx
           ON stella_report_tasks (client_id, created_at DESC)""")
+        query("""CREATE TABLE IF NOT EXISTS stella_scheduled_tasks (
+          schedule_id text PRIMARY KEY, client_id text NOT NULL, title text NOT NULL, prompt text NOT NULL,
+          execution_mode text NOT NULL CHECK (execution_mode IN ('algorithm','llm')), cadence text NOT NULL,
+          scope jsonb NOT NULL DEFAULT '{}'::jsonb, api_plan jsonb NOT NULL DEFAULT '{}'::jsonb,
+          active boolean NOT NULL DEFAULT true, next_run_at timestamptz NOT NULL DEFAULT now(),
+          last_run_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now())""")
+        query("ALTER TABLE stella_scheduled_tasks ADD COLUMN IF NOT EXISTS task_kind text NOT NULL DEFAULT 'report'")
+        query("ALTER TABLE stella_scheduled_tasks ADD COLUMN IF NOT EXISTS system_managed boolean NOT NULL DEFAULT false")
+        query("ALTER TABLE stella_scheduled_tasks ADD COLUMN IF NOT EXISTS rule_config jsonb NOT NULL DEFAULT '{}'::jsonb")
+        query("ALTER TABLE stella_scheduled_tasks ADD COLUMN IF NOT EXISTS schedule_config jsonb NOT NULL DEFAULT '{}'::jsonb")
+        query("""CREATE TABLE IF NOT EXISTS stella_scheduled_task_runs (
+          run_id text PRIMARY KEY, schedule_id text NOT NULL REFERENCES stella_scheduled_tasks(schedule_id) ON DELETE CASCADE,
+          status text NOT NULL, phase text NOT NULL DEFAULT 'queued', report_content text, execution_log jsonb NOT NULL DEFAULT '[]'::jsonb,
+          error_message text, started_at timestamptz NOT NULL DEFAULT now(), completed_at timestamptz)""")
+        query("CREATE INDEX IF NOT EXISTS stella_scheduled_tasks_due_idx ON stella_scheduled_tasks (active,next_run_at)")
+        query("CREATE INDEX IF NOT EXISTS stella_scheduled_task_runs_schedule_idx ON stella_scheduled_task_runs (schedule_id,started_at DESC)")
+        ensure_system_risk_scan_task()
         STELLA_MEMORY_READY = True
 
 def stella_client_id(payload):
@@ -2794,6 +3147,359 @@ def stella_report_task_detail(task_id):
         return jsonify({'task':stella_report_task_payload(rows[0])})
     except (ValueError, subprocess.CalledProcessError) as error:
         return jsonify({'error':str(error)[:240]}), 400
+
+def stella_schedule_payload(row):
+    def parsed(value, fallback):
+        try: return json.loads(value) if isinstance(value, str) else (value or fallback)
+        except (TypeError, ValueError, json.JSONDecodeError): return fallback
+    return {**row, 'scope':parsed(row.get('scope'), {}), 'api_plan':parsed(row.get('api_plan'), {}), 'schedule_config':parsed(row.get('schedule_config'), {}),
+            'rule_config':parsed(row.get('rule_config'), {}),
+            'system_managed':str(row.get('system_managed')).lower() in {'true','t','1'},
+            'active':str(row.get('active')).lower() in {'true','t','1'}}
+
+RISK_RULE_METRICS = {
+    'throughput_per_100_story_points': {'label':'百人天吞吐量', 'aliases':['吞吐量','throughput'], 'direction':'low'},
+    'defect_rate_per_100_story_points': {'label':'百人天缺陷率', 'aliases':['缺陷率','defect rate'], 'direction':'high'},
+    'delivery_completed_story_points': {'label':'完成故事点', 'aliases':['故事点','story point'], 'direction':'low'},
+    'delivery_completed_count': {'label':'完成需求与技术需求数', 'aliases':['完成数量','需求数量','完成事项'], 'direction':'low'},
+}
+
+def stella_compile_risk_rule(prompt):
+    """Compile a narrow, auditable rule grammar from a natural-language goal.
+
+    A model may help the user phrase a goal, but the runtime accepts only this
+    whitelist.  It prevents a task prompt from becoming arbitrary SQL/JS.
+    """
+    text = str(prompt or '').strip()
+    normalized = text.lower()
+    metric_key = next((key for key, item in RISK_RULE_METRICS.items()
+                       if any(alias.lower() in normalized for alias in item['aliases'])), '')
+    operator = 'lt' if re.search(r'低于|小于|不足|少于|低过|<', text) else ('gt' if re.search(r'高于|大于|超过|超出|>', text) else '')
+    # Chinese characters are matched by ``\w``; only reject a preceding digit
+    # or decimal separator so phrases such as “大于50的交付团队” compile.
+    numbers = re.findall(r'(?<![0-9.])(-?\d+(?:\.\d+)?)\s*(?:%|个百分点)?', text)
+    if not metric_key or not operator or not numbers:
+        return None
+    threshold = float(numbers[-1])
+    if threshold < 0 or threshold > 1000000:
+        return None
+    dimension_type = 'team' if re.search(r'交付团队|团队', text) else ('all' if re.search(r'组织|整体|全局', text) else 'project')
+    metric = RISK_RULE_METRICS[metric_key]
+    return {'version':'v1', 'metric_key':metric_key, 'metric_label':metric['label'], 'operator':operator,
+            'threshold':threshold, 'dimension_type':dimension_type, 'time_grain':'month',
+            'interpretation':f"最新月度 · {'交付团队' if dimension_type == 'team' else ('组织' if dimension_type == 'all' else '项目集')} · {metric['label']} {'低于' if operator == 'lt' else '高于'} {threshold:g}"}
+
+def stella_custom_risk_candidates(schedule):
+    rule = schedule.get('rule_config') if isinstance(schedule.get('rule_config'), dict) else {}
+    metric_key, operator = rule.get('metric_key'), rule.get('operator')
+    if metric_key not in RISK_RULE_METRICS or operator not in {'lt','gt'}:
+        raise ValueError('自定义风险规则缺少受支持的指标、比较方式或阈值。')
+    dimension_type = rule.get('dimension_type') if rule.get('dimension_type') in {'all','team','project'} else 'project'
+    threshold = float(rule.get('threshold'))
+    rows = query(f"""WITH latest AS (SELECT max(period_start) AS period_start FROM metric_eav
+      WHERE time_grain='month' AND dimension_type={sql_lit(dimension_type)} AND metric_key={sql_lit(metric_key)})
+      SELECT metric.dimension_value,metric.metric_value,to_char(metric.period_start,'YYYY-MM') AS period
+      FROM metric_eav metric CROSS JOIN latest WHERE metric.time_grain='month'
+        AND metric.dimension_type={sql_lit(dimension_type)} AND metric.metric_key={sql_lit(metric_key)}
+        AND metric.period_start=latest.period_start ORDER BY metric.metric_value""")
+    matched = [row for row in rows if (_number(row.get('metric_value')) < threshold if operator == 'lt' else _number(row.get('metric_value')) > threshold)]
+    label = RISK_RULE_METRICS[metric_key]['label']; comparator = '低于' if operator == 'lt' else '高于'
+    return [{'id':f"custom:{schedule['schedule_id']}:{row['dimension_value']}", 'severity':'risk', 'source':'自定义风险规则',
+             'scope':row['dimension_value'], 'dimension_type':dimension_type,
+             'title':f'{label}{comparator}风险阈值',
+             'facts':f"{row.get('period') or '最新月度'} {label} {_number(row.get('metric_value')):.2f}；规则阈值：{comparator} {threshold:g}。",
+             'hypothesis':'该规则仅标识需要 PMO 核验的数值偏离，不能单独证明根因。',
+             'next_step':'复核完成故事点、工作项状态、容量变化与相关阻塞，再决定派发或关闭。',
+             'href':'/delivery-efficiency'} for row in matched]
+
+def stella_schedule_plan(prompt, context, rule_config=None):
+    """Expose a governed API composition; prompts never become executable code."""
+    routes = list(dict.fromkeys(context.get('route_trace') or []))
+    rule_config = rule_config or {}
+    is_risk_rule = bool(rule_config.get('metric_key'))
+    if is_risk_rule:
+        routes = list(dict.fromkeys(routes + ['统一交付指标 EAV','风险与行动中心治理事项']))
+    return {'version':'v1', 'compiler':'stella governed prompt planner', 'task_kind':'risk_rule' if is_risk_rule else 'report', 'routes':routes,
+            'steps':[{'adapter':route, 'purpose':'采集受控事实'} for route in routes] +
+                    [{'adapter':'governance_candidate_sync' if is_risk_rule else 'report_packager', 'purpose':'同步候选事项' if is_risk_rule else '合并事实、组织知识与报告模板'}],
+            'rule_interpretation':rule_config.get('interpretation',''),
+            'boundary':'仅调用 Stella 已注册的只读事实适配器；不执行模型生成的 JavaScript、SQL 或外部写操作。'}
+
+def stella_schedule_start_at(value):
+    """Validate a browser-local schedule datetime before it reaches SQL."""
+    text = str(value or '').strip()
+    if not text:
+        return None
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError as error:
+        raise ValueError('定时日期格式无效。') from error
+    if moment < datetime.now():
+        raise ValueError('首次执行日期需要晚于当前时间。')
+    return moment.replace(second=0, microsecond=0).isoformat(sep=' ')
+
+def stella_schedule_config(payload, fallback_cadence='weekly'):
+    """Validate a small Cron-like schedule grammar without accepting code."""
+    raw = payload.get('schedule_config') if isinstance(payload.get('schedule_config'), dict) else {}
+    mode = str(raw.get('mode') or '').strip()
+    if not mode:
+        legacy = str(payload.get('cadence') or fallback_cadence)
+        unit = {'minutely':'minutes','hourly':'hours','daily':'days'}.get(legacy)
+        return {'mode':'interval','unit':unit,'every':1} if unit else {'mode':'weekly','days':[0],'time':'09:00'}
+    if mode in {'interval','custom'}:
+        unit = str(raw.get('unit') or 'hours'); every = int(raw.get('every') or 1)
+        if unit not in {'minutes','hours','days'} or not 1 <= every <= 999: raise ValueError('间隔调度需要设置 1 至 999 的分钟、小时或天数。')
+        return {'mode':'interval','unit':unit,'every':every}
+    time_of_day = str(raw.get('time') or '09:00')
+    if not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', time_of_day): raise ValueError('执行时间应为 HH:MM。')
+    if mode == 'daily': return {'mode':'daily','time':time_of_day}
+    if mode == 'weekly':
+        days = sorted({int(day) for day in raw.get('days',[]) if str(day).isdigit()})
+        if not days or any(day not in range(7) for day in days): raise ValueError('每周调度至少选择一个星期。')
+        return {'mode':'weekly','days':days,'time':time_of_day}
+    if mode == 'monthly':
+        start_text = str(payload.get('start_at') or '').strip()
+        try: start_day = datetime.fromisoformat(start_text).day if start_text else 1
+        except ValueError: start_day = 1
+        day = int(raw.get('day') or start_day)
+        if not 1 <= day <= 28: raise ValueError('每月执行日期需在 1 至 28 日之间。')
+        return {'mode':'monthly','day':day,'time':time_of_day}
+    raise ValueError('不支持的调度模式。')
+
+def stella_next_run(schedule_config, reference=None):
+    now = reference or datetime.now(); mode = schedule_config['mode']
+    if mode == 'interval': return now + timedelta(**{schedule_config['unit']:schedule_config['every']})
+    hour, minute = map(int, schedule_config['time'].split(':'))
+    if mode == 'daily':
+        candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        return candidate if candidate > now else candidate + timedelta(days=1)
+    if mode == 'monthly':
+        candidate = now.replace(day=schedule_config['day'], hour=hour, minute=minute, second=0, microsecond=0)
+        if candidate > now: return candidate
+        month = 1 if candidate.month == 12 else candidate.month + 1; year = candidate.year + (1 if candidate.month == 12 else 0)
+        return candidate.replace(year=year, month=month)
+    candidates = [now.replace(hour=hour, minute=minute, second=0, microsecond=0) + timedelta(days=(day-now.weekday()) % 7) for day in schedule_config['days']]
+    future = [item if item > now else item + timedelta(days=7) for item in candidates]
+    return min(future)
+
+def stella_scheduled_context(schedule):
+    scope = schedule.get('scope') if isinstance(schedule.get('scope'), dict) else {}
+    context = stella_research_request({'question':schedule['prompt'], 'scope':scope,
+                                       'execution_mode':schedule.get('execution_mode','algorithm')})
+    return {**context, 'assessment_kind':'scheduled_pmo_task', 'title':schedule['title'],
+            'max_tokens':1200, 'schedule_id':schedule['schedule_id']}
+
+def stella_run_scheduled_task(schedule_id, run_id):
+    logs = []
+    def log(phase, message):
+        logs.append({'at':time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'phase':phase, 'message':message})
+        query(f"UPDATE stella_scheduled_task_runs SET phase={sql_lit(phase)},execution_log={sql_lit(json.dumps(logs, ensure_ascii=False))}::jsonb WHERE run_id={sql_lit(run_id)}")
+    try:
+        row = query(f"SELECT * FROM stella_scheduled_tasks WHERE schedule_id={sql_lit(schedule_id)}")
+        if not row: raise ValueError('定时任务不存在。')
+        schedule = stella_schedule_payload(row[0]); log('planning','已解析提示词，并锁定受控事实适配器。')
+        # Older tasks created before the Chinese threshold parser was corrected
+        # may have been stored as reports.  Upgrade them just before execution
+        # so “交付团队吞吐量大于 50” never falls back to organization reporting.
+        if schedule.get('task_kind') == 'report':
+            inferred_rule = stella_compile_risk_rule(schedule.get('prompt'))
+            if inferred_rule:
+                context = stella_research_request({'question':schedule['prompt'], 'scope':schedule.get('scope') or {}, 'execution_mode':schedule.get('execution_mode','algorithm')})
+                plan = stella_schedule_plan(schedule['prompt'], context, inferred_rule)
+                query(f"UPDATE stella_scheduled_tasks SET task_kind='risk_rule',rule_config={sql_lit(json.dumps(inferred_rule,ensure_ascii=False))}::jsonb,api_plan={sql_lit(json.dumps(plan,ensure_ascii=False))}::jsonb,updated_at=now() WHERE schedule_id={sql_lit(schedule_id)}")
+                schedule = {**schedule, 'task_kind':'risk_rule', 'rule_config':inferred_rule, 'api_plan':plan}
+                log('rule_upgrade','已将历史治理报告重新编译为交付团队风险规则。')
+        if schedule.get('task_kind') in {'risk_scan','risk_rule'}:
+            if schedule.get('task_kind') == 'risk_scan':
+                with PMO_SIGNAL_CACHE_LOCK:
+                    PMO_SIGNAL_CACHE.update({'created_at':0.0, 'value':None})
+                log('fact_collection','已刷新研发效能、会议、运维、DevOps 与发布治理证据。')
+                candidates = pmo_signal_data().get('candidates', [])
+                source_label = '跨系统固定规则'
+            else:
+                log('fact_collection','已读取统一交付指标 EAV 的最新月度受控事实。')
+                candidates = stella_custom_risk_candidates(schedule)
+                source_label = (schedule.get('rule_config') or {}).get('interpretation') or '自定义阈值规则'
+            log('candidate_sync',f"规则命中 {len(candidates)} 条候选事项，正在保留既有治理生命周期并同步。")
+            sync_governance_candidates(candidates)
+            report = f"{schedule['title']}\n\n规则：{source_label}\n本次命中：{len(candidates)} 条候选事项。\n\n已同步至风险与行动中心；既有事项的派发、接受、处理中、待验证和关闭状态均保持不被扫描覆盖。\n查看与处置：/risk-actions"
+            log('completed','候选事项已同步至风险与行动中心，保留本次执行审计记录。')
+            query(f"UPDATE stella_scheduled_task_runs SET status='completed',phase='completed',report_content={sql_lit(report)},execution_log={sql_lit(json.dumps(logs, ensure_ascii=False))}::jsonb,completed_at=now() WHERE run_id={sql_lit(run_id)}")
+            return
+        context = stella_scheduled_context(schedule); log('fact_collection',f"已组合 {len(context.get('route_trace') or [])} 个受控 API 适配器。")
+        parts, result = [], {}
+        log('generation','正在生成本次执行报告。')
+        for item in analyze_stream(context):
+            if item.get('event') == 'delta': parts.append(str((item.get('data') or {}).get('text') or ''))
+            elif item.get('event') == 'complete': result = item.get('data') or {}
+        report = str(result.get('analysis') or result.get('text') or ''.join(parts)).strip()
+        if not report: raise RuntimeError('未返回可保存的报告内容。')
+        log('completed','报告已生成并保留执行日志。')
+        query(f"UPDATE stella_scheduled_task_runs SET status='completed',phase='completed',report_content={sql_lit(report[:40000])},execution_log={sql_lit(json.dumps(logs, ensure_ascii=False))}::jsonb,completed_at=now() WHERE run_id={sql_lit(run_id)}")
+    except Exception as error:
+        logs.append({'at':time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'phase':'failed', 'message':str(error)[:500]})
+        app.logger.exception('scheduled Stella task failed')
+        query(f"UPDATE stella_scheduled_task_runs SET status='failed',phase='failed',error_message={sql_lit(str(error)[:500])},execution_log={sql_lit(json.dumps(logs, ensure_ascii=False))}::jsonb,completed_at=now() WHERE run_id={sql_lit(run_id)}")
+
+def start_stella_scheduled_run(schedule_id):
+    run_id = 'stella_run_' + uuid.uuid4().hex
+    query(f"INSERT INTO stella_scheduled_task_runs (run_id,schedule_id,status,phase) VALUES ({sql_lit(run_id)},{sql_lit(schedule_id)},'running','queued')")
+    threading.Thread(target=stella_run_scheduled_task, args=(schedule_id,run_id), daemon=True, name=run_id[:36]).start()
+    return run_id
+
+@app.get('/api/stella-schedules')
+def stella_schedules():
+    try:
+        client_id = stella_client_id(request.args); ensure_stella_memory_storage()
+        rows = query(f"""SELECT schedule.*, latest.run_id,latest.status AS last_status,latest.started_at AS last_started_at
+          FROM stella_scheduled_tasks schedule LEFT JOIN LATERAL (SELECT run_id,status,started_at FROM stella_scheduled_task_runs run
+          WHERE run.schedule_id=schedule.schedule_id ORDER BY started_at DESC LIMIT 1) latest ON true
+          WHERE schedule.client_id IN ({sql_lit(client_id)},{sql_lit(STELLA_SYSTEM_CLIENT_ID)})
+          ORDER BY schedule.system_managed DESC,schedule.active DESC,schedule.next_run_at""")
+        return jsonify({'schedules':[stella_schedule_payload(row) for row in rows], 'cadences':[{**{'value':key}, **value} for key,value in STELLA_SCHEDULE_CADENCES.items()]})
+    except (ValueError, subprocess.CalledProcessError) as error: return jsonify({'error':str(error)[:240]}), 400
+
+@app.post('/api/stella-research/schedules')
+@app.post('/api/stella-schedules')
+def create_stella_schedule():
+    payload = request.get_json(silent=True) or {}
+    try:
+        client_id = stella_client_id(payload); ensure_stella_memory_storage()
+        prompt = str(payload.get('prompt') or '').strip(); title = str(payload.get('title') or '').strip()
+        cadence = str(payload.get('cadence') or 'weekly'); mode = str(payload.get('execution_mode') or 'algorithm')
+        if len(prompt) < 8 or len(prompt) > 1200: raise ValueError('请填写 8 至 1200 字的任务提示词。')
+        if not title: title = stella_question_title(prompt)[:72]
+        if cadence not in {*STELLA_SCHEDULE_CADENCES, 'custom'} or mode not in {'algorithm','llm'}: raise ValueError('定时频率或编制方式无效。')
+        scope = payload.get('scope') if isinstance(payload.get('scope'), dict) else {}
+        start_at = stella_schedule_start_at(payload.get('start_at'))
+        schedule_config = stella_schedule_config(payload, cadence)
+        if cadence == 'custom': cadence = 'minutely'
+        context = stella_research_request({'question':prompt,'scope':scope,'execution_mode':mode})
+        rule_config = stella_compile_risk_rule(prompt)
+        schedule_id = 'stella_schedule_' + uuid.uuid4().hex; plan = stella_schedule_plan(prompt, context, rule_config)
+        task_kind = 'risk_rule' if rule_config else 'report'
+        query(f"""INSERT INTO stella_scheduled_tasks (schedule_id,client_id,title,prompt,execution_mode,cadence,scope,api_plan,task_kind,rule_config,schedule_config,next_run_at)
+          VALUES ({sql_lit(schedule_id)},{sql_lit(client_id)},{sql_lit(title)},{sql_lit(prompt)},{sql_lit(mode)},{sql_lit(cadence)},
+          {sql_lit(json.dumps(scope,ensure_ascii=False))}::jsonb,{sql_lit(json.dumps(plan,ensure_ascii=False))}::jsonb,{sql_lit(task_kind)},
+          {sql_lit(json.dumps(rule_config or {},ensure_ascii=False))}::jsonb,{sql_lit(json.dumps(schedule_config,ensure_ascii=False))}::jsonb,{sql_lit(start_at) + '::timestamptz' if start_at else sql_lit(stella_next_run(schedule_config).isoformat(sep=' ')) + '::timestamptz'})""")
+        message = '风险规则定时任务已创建；命中结果会同步到风险与行动中心。' if rule_config else '定时任务已创建；可在任务中心查看下一次执行与历史报告。'
+        return jsonify({'schedule_id':schedule_id,'title':title,'task_kind':task_kind,'rule_config':rule_config or {},'plan':plan,'message':message}), 201
+    except (ValueError, subprocess.CalledProcessError) as error: return jsonify({'error':str(error)[:240]}), 400
+
+@app.put('/api/stella-schedules/<schedule_id>')
+def update_stella_schedule(schedule_id):
+    payload = request.get_json(silent=True) or {}
+    try:
+        client_id=stella_client_id(payload); ensure_stella_memory_storage()
+        row=query(f"SELECT * FROM stella_scheduled_tasks WHERE schedule_id={sql_lit(schedule_id)} AND client_id IN ({sql_lit(client_id)},{sql_lit(STELLA_SYSTEM_CLIENT_ID)})")
+        if not row: return jsonify({'error':'定时任务不存在或不属于当前工作区。'}),404
+        schedule=stella_schedule_payload(row[0]); prompt=str(payload.get('prompt',schedule['prompt'])).strip(); cadence=str(payload.get('cadence',schedule['cadence'])); mode=str(payload.get('execution_mode',schedule['execution_mode']))
+        start_at = stella_schedule_start_at(payload.get('start_at')); schedule_config = stella_schedule_config(payload, cadence)
+        if cadence == 'custom': cadence = 'minutely'
+        if schedule.get('system_managed'):
+            if cadence not in STELLA_SCHEDULE_CADENCES or mode not in {'algorithm','llm'}: raise ValueError('定时频率或编制方式无效。')
+            if len(prompt) < 8 or len(prompt) > 1200: raise ValueError('治理提示词需要为 8 至 1200 个字符。')
+            next_run = sql_lit(start_at) + '::timestamptz' if start_at else sql_lit(stella_next_run(schedule_config).isoformat(sep=' ')) + '::timestamptz'
+            query(f"UPDATE stella_scheduled_tasks SET title={sql_lit(str(payload.get('title') or schedule['title'])[:120])},prompt={sql_lit(prompt)},cadence={sql_lit(cadence)},execution_mode={sql_lit(mode)},schedule_config={sql_lit(json.dumps(schedule_config,ensure_ascii=False))}::jsonb,active=true,next_run_at={next_run},updated_at=now() WHERE schedule_id={sql_lit(schedule_id)}")
+            return jsonify({'message':'系统风险扫描的提示词、频率、首次执行时间和编制方式已更新；受控执行脚本与治理闭环保持可审计。','plan':schedule['api_plan']})
+        if len(prompt)<8 or cadence not in STELLA_SCHEDULE_CADENCES or mode not in {'algorithm','llm'}: raise ValueError('提示词、定时频率或编制方式无效。')
+        context=stella_research_request({'question':prompt,'scope':schedule['scope'],'execution_mode':mode}); rule_config=stella_compile_risk_rule(prompt); plan=stella_schedule_plan(prompt,context,rule_config)
+        task_kind='risk_rule' if rule_config else 'report'
+        next_run = sql_lit(start_at) + '::timestamptz' if start_at else sql_lit(stella_next_run(schedule_config).isoformat(sep=' ')) + '::timestamptz'
+        query(f"UPDATE stella_scheduled_tasks SET title={sql_lit(str(payload.get('title') or schedule['title'])[:120])},prompt={sql_lit(prompt)},execution_mode={sql_lit(mode)},cadence={sql_lit(cadence)},schedule_config={sql_lit(json.dumps(schedule_config,ensure_ascii=False))}::jsonb,active={sql_lit(bool(payload.get('active',schedule['active'])))},api_plan={sql_lit(json.dumps(plan,ensure_ascii=False))}::jsonb,task_kind={sql_lit(task_kind)},rule_config={sql_lit(json.dumps(rule_config or {},ensure_ascii=False))}::jsonb,next_run_at={next_run},updated_at=now() WHERE schedule_id={sql_lit(schedule_id)}")
+        return jsonify({'message':'定时任务已更新。','plan':plan})
+    except (ValueError, subprocess.CalledProcessError) as error: return jsonify({'error':str(error)[:240]}),400
+
+@app.patch('/api/stella-schedules/<schedule_id>/activation')
+def set_stella_schedule_activation(schedule_id):
+    """Suspend or resume a user task without recompiling its governed plan."""
+    payload = request.get_json(silent=True) or {}
+    try:
+        client_id = stella_client_id(payload); ensure_stella_memory_storage()
+        rows = query(f"SELECT * FROM stella_scheduled_tasks WHERE schedule_id={sql_lit(schedule_id)} AND client_id={sql_lit(client_id)}")
+        if not rows: return jsonify({'error':'定时任务不存在或不属于当前工作区。'}), 404
+        schedule = stella_schedule_payload(rows[0])
+        if schedule.get('system_managed'):
+            return jsonify({'error':'系统默认风险扫描不可挂起；可在“配置计划”中调整其提示词与频率。'}), 403
+        active = payload.get('active')
+        if not isinstance(active, bool): raise ValueError('请明确指定任务是启用还是挂起。')
+        if active:
+            config = schedule.get('schedule_config') or stella_schedule_config({}, schedule['cadence'])
+            next_run = sql_lit(stella_next_run(config).isoformat(sep=' ')) + '::timestamptz'
+            query(f"UPDATE stella_scheduled_tasks SET active=true,next_run_at={next_run},updated_at=now() WHERE schedule_id={sql_lit(schedule_id)}")
+            return jsonify({'active':True, 'message':'定时任务已恢复；下次执行时间已按原计划重新计算。'})
+        query(f"UPDATE stella_scheduled_tasks SET active=false,updated_at=now() WHERE schedule_id={sql_lit(schedule_id)}")
+        return jsonify({'active':False, 'message':'定时任务已挂起；提示词、规则、配置与历史报告均已保留。'})
+    except (ValueError, subprocess.CalledProcessError) as error:
+        return jsonify({'error':str(error)[:240]}), 400
+
+@app.delete('/api/stella-schedules/<schedule_id>')
+def delete_stella_schedule(schedule_id):
+    """Delete only a user-owned execution definition and its cascaded run history."""
+    payload = request.get_json(silent=True) or {}
+    try:
+        client_id = stella_client_id(payload); ensure_stella_memory_storage()
+        rows = query(f"SELECT * FROM stella_scheduled_tasks WHERE schedule_id={sql_lit(schedule_id)} AND client_id={sql_lit(client_id)}")
+        if not rows: return jsonify({'error':'定时任务不存在或不属于当前工作区。'}), 404
+        schedule = stella_schedule_payload(rows[0])
+        if schedule.get('system_managed'):
+            return jsonify({'error':'系统默认风险扫描不可删除。'}), 403
+        running = query(f"SELECT 1 FROM stella_scheduled_task_runs WHERE schedule_id={sql_lit(schedule_id)} AND status='running' LIMIT 1")
+        if running: return jsonify({'error':'任务正在执行，完成后再删除。'}), 409
+        query(f"DELETE FROM stella_scheduled_tasks WHERE schedule_id={sql_lit(schedule_id)} AND client_id={sql_lit(client_id)}")
+        return jsonify({'schedule_id':schedule_id, 'message':'定时任务及其执行记录已删除。'})
+    except (ValueError, subprocess.CalledProcessError) as error:
+        return jsonify({'error':str(error)[:240]}), 400
+
+@app.post('/api/stella-schedules/<schedule_id>/run')
+def run_stella_schedule(schedule_id):
+    payload=request.get_json(silent=True) or {}
+    try:
+        client_id=stella_client_id(payload); ensure_stella_memory_storage()
+        rows=query(f"SELECT schedule_id FROM stella_scheduled_tasks WHERE schedule_id={sql_lit(schedule_id)} AND client_id IN ({sql_lit(client_id)},{sql_lit(STELLA_SYSTEM_CLIENT_ID)})")
+        if not rows: return jsonify({'error':'定时任务不存在或不属于当前工作区。'}),404
+        return jsonify({'run_id':start_stella_scheduled_run(schedule_id),'status':'running'}),202
+    except (ValueError, subprocess.CalledProcessError) as error: return jsonify({'error':str(error)[:240]}),400
+
+@app.get('/api/stella-schedules/<schedule_id>/runs')
+def stella_schedule_runs(schedule_id):
+    try:
+        client_id=stella_client_id(request.args); ensure_stella_memory_storage()
+        owns=query(f"SELECT 1 FROM stella_scheduled_tasks WHERE schedule_id={sql_lit(schedule_id)} AND client_id IN ({sql_lit(client_id)},{sql_lit(STELLA_SYSTEM_CLIENT_ID)})")
+        if not owns: return jsonify({'error':'定时任务不存在或不属于当前工作区。'}),404
+        rows=query(f"SELECT * FROM stella_scheduled_task_runs WHERE schedule_id={sql_lit(schedule_id)} ORDER BY started_at DESC LIMIT 30")
+        for row in rows:
+            try: row['execution_log']=json.loads(row.get('execution_log') or '[]')
+            except (TypeError,ValueError): row['execution_log']=[]
+        return jsonify({'runs':rows})
+    except (ValueError, subprocess.CalledProcessError) as error: return jsonify({'error':str(error)[:240]}),400
+
+def stella_schedule_dispatcher():
+    """Small in-process scheduler for the local Flask deployment.
+    The DB remains the source of truth; a restart only delays a due run until
+    the next polling cycle and never loses its task definition or reports.
+    """
+    while True:
+        try:
+            with STELLA_SCHEDULER_LOCK:
+                ensure_stella_memory_storage()
+                due=query("SELECT schedule_id,cadence,schedule_config FROM stella_scheduled_tasks WHERE active=true AND next_run_at<=now() ORDER BY next_run_at LIMIT 6")
+                for item in due:
+                    cadence=item.get('cadence')
+                    config=STELLA_SCHEDULE_CADENCES.get(cadence)
+                    if not config: continue
+                    try: schedule_config=json.loads(item.get('schedule_config') or '{}')
+                    except (TypeError, ValueError): schedule_config={}
+                    next_run = stella_next_run(schedule_config or stella_schedule_config({}, cadence)).isoformat(sep=' ')
+                    query(f"UPDATE stella_scheduled_tasks SET last_run_at=now(),next_run_at={sql_lit(next_run)}::timestamptz,updated_at=now() WHERE schedule_id={sql_lit(item['schedule_id'])}")
+                    start_stella_scheduled_run(item['schedule_id'])
+        except Exception:
+            app.logger.exception('scheduled task dispatcher cycle failed')
+        time.sleep(30)
+
+def start_stella_schedule_dispatcher():
+    thread=threading.Thread(target=stella_schedule_dispatcher, daemon=True, name='stella-schedule-dispatcher')
+    thread.start()
 
 @app.post('/api/stella-research/query/stream')
 def stella_research_query_stream():
@@ -3038,9 +3744,20 @@ def cmmi_target_gap_map(process_domains, target_level, summary, evidence, effici
                         'gaps': [requirement['label'] for requirement in requirements if not requirement['met']]})
     return results
 
-def meeting_cmmi_context(grain, dimension, period):
+def normalize_cmmi_projects(values):
+    if isinstance(values, str): values = values.split(',')
+    values = values or []
+    return sorted({str(value).strip() for value in values if str(value).strip()})[:80]
+
+def cmmi_project_scope(values):
+    return json.dumps(normalize_cmmi_projects(values), ensure_ascii=False)
+
+def meeting_cmmi_context(grain, dimension, period, projects=None):
     grain = grain if grain in {'year', 'quarter', 'month'} else 'month'
     dimension = dimension if dimension in {'team', 'project', 'organization'} else 'team'
+    projects = normalize_cmmi_projects(projects)
+    project_values = ','.join(sql_lit(project) for project in projects)
+    record_project_clause = f" AND project IN ({project_values})" if projects else ''
     entity_dimension = 'team' if dimension == 'organization' else dimension
     summary_rows = query(f"""SELECT
       max(metric_value) FILTER (WHERE metric_key='meeting_count') AS meeting_count,
@@ -3052,8 +3769,24 @@ def meeting_cmmi_context(grain, dimension, period):
       max(metric_value) FILTER (WHERE metric_key='compliance_rate') AS compliance_rate
       FROM meeting_metric_eav WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)} AND dimension_type='all'""")
     summary = summary_rows[0] if summary_rows else {}
+    if projects:
+        summary_rows = query(f"""SELECT count(*) AS meeting_count,
+          round(sum(duration_minutes)::numeric/60,2) AS meeting_hours,
+          round(avg(quality_score),2) AS average_quality_score,
+          round(avg(cmmi_score),2) AS average_cmmi_score,
+          round(avg(risk_score),2) AS average_risk_score,
+          sum(action_item_count) AS action_item_count,
+          round(100 * avg(CASE WHEN quality_score >= 3 THEN 1 ELSE 0 END),2) AS compliance_rate
+          FROM meeting_records WHERE date_trunc({sql_lit({'month':'month','quarter':'quarter','year':'year'}[grain])}, occurred_at)::date={sql_lit(period)}{record_project_clause}""")
+        summary = summary_rows[0] if summary_rows else {}
     is_organization = dimension == 'organization'
-    if is_organization:
+    if is_organization and projects:
+        entities = query(f"""SELECT delivery_team AS name, count(*) AS meeting_count,
+          round(avg(quality_score),2) AS quality, round(avg(cmmi_score),2) AS cmmi,
+          round(100 * avg(CASE WHEN quality_score >= 3 THEN 1 ELSE 0 END),2) AS compliance_rate
+          FROM meeting_records WHERE date_trunc({sql_lit({'month':'month','quarter':'quarter','year':'year'}[grain])}, occurred_at)::date={sql_lit(period)}{record_project_clause}
+          GROUP BY delivery_team ORDER BY meeting_count DESC, delivery_team""")
+    elif is_organization:
         entities = query(f"""WITH delivery_teams AS (
             SELECT dimension_value AS name
             FROM metric_eav
@@ -3083,16 +3816,17 @@ def meeting_cmmi_context(grain, dimension, period):
           FROM meeting_metric_eav WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)} AND dimension_type={sql_lit(entity_dimension)}
           GROUP BY dimension_value ORDER BY quality DESC, dimension_value""")
     types = query(f"""SELECT meeting_type, count(*) AS meeting_count, round(sum(duration_minutes)::numeric/60,2) AS meeting_hours
-      FROM meeting_records WHERE date_trunc({sql_lit({'month':'month','quarter':'quarter','year':'year'}[grain])}, occurred_at)::date={sql_lit(period)}
+      FROM meeting_records WHERE date_trunc({sql_lit({'month':'month','quarter':'quarter','year':'year'}[grain])}, occurred_at)::date={sql_lit(period)}{record_project_clause}
       GROUP BY meeting_type ORDER BY meeting_count DESC, meeting_type""")
     date_part = {'month':'month','quarter':'quarter','year':'year'}[grain]
     scope = f"date_trunc({sql_lit(date_part)}, evidence_date)::date={sql_lit(period)}"
+    evidence_project_clause = f" AND project IN ({project_values})" if projects else ''
     communication_summary = query(f"""SELECT count(*) AS evidence_count,
         count(DISTINCT nullif(delivery_team,'')) AS team_coverage,
         count(DISTINCT nullif(project,'')) AS project_coverage,
         count(DISTINCT nullif(architect,'')) AS architect_coverage,
         count(*) FILTER (WHERE action_status IN ('已完成','完成','Closed','Done')) AS closed_actions
-      FROM cmmi_communication_evidence WHERE {scope}""")[0]
+      FROM cmmi_communication_evidence WHERE {scope}{evidence_project_clause}""")[0]
     deliverable_summary = query(f"""SELECT count(*) AS evidence_count,
         count(*) FILTER (WHERE source_date_known=false) AS current_real_baseline_count,
         count(*) FILTER (WHERE source_date_known=true) AS dated_evidence_count,
@@ -3102,28 +3836,29 @@ def meeting_cmmi_context(grain, dimension, period):
         round(avg(completeness_score),2) AS average_completeness_score,
         round(avg(traceability_score),2) AS average_traceability_score,
         count(*) FILTER (WHERE review_status IN ('已评审','通过','Approved','Done')) AS reviewed_artifacts
-      FROM cmmi_deliverable_evidence WHERE source_date_known=false OR {scope}""")[0]
+      FROM cmmi_deliverable_evidence WHERE ({'(' + scope + ')' if projects else 'source_date_known=false OR ' + scope}){evidence_project_clause}""")[0]
     team_evidence = query(f"""WITH evidence AS (
-        SELECT delivery_team AS entity_name, 'communication' AS source FROM cmmi_communication_evidence WHERE {scope}
-        UNION ALL SELECT delivery_team, 'deliverable' FROM cmmi_deliverable_evidence WHERE source_date_known=true AND {scope}
+        SELECT delivery_team AS entity_name, 'communication' AS source FROM cmmi_communication_evidence WHERE {scope}{evidence_project_clause}
+        UNION ALL SELECT delivery_team, 'deliverable' FROM cmmi_deliverable_evidence WHERE source_date_known=true AND {scope}{evidence_project_clause}
       ) SELECT entity_name, count(*) AS evidence_count,
         count(*) FILTER (WHERE source='communication') AS communication_count,
         count(*) FILTER (WHERE source='deliverable') AS deliverable_count
       FROM evidence WHERE coalesce(entity_name,'')<>'' GROUP BY entity_name ORDER BY evidence_count DESC, entity_name LIMIT 12""")
     architect_evidence = query(f"""WITH evidence AS (
-        SELECT architect AS entity_name, 'communication' AS source FROM cmmi_communication_evidence WHERE {scope}
-        UNION ALL SELECT architect, 'deliverable' FROM cmmi_deliverable_evidence WHERE source_date_known=true AND {scope}
+        SELECT architect AS entity_name, 'communication' AS source FROM cmmi_communication_evidence WHERE {scope}{evidence_project_clause}
+        UNION ALL SELECT architect, 'deliverable' FROM cmmi_deliverable_evidence WHERE source_date_known=true AND {scope}{evidence_project_clause}
       ) SELECT entity_name, count(*) AS evidence_count,
         count(*) FILTER (WHERE source='communication') AS communication_count,
         count(*) FILTER (WHERE source='deliverable') AS deliverable_count
       FROM evidence WHERE coalesce(entity_name,'')<>'' GROUP BY entity_name ORDER BY evidence_count DESC, entity_name LIMIT 12""")
+    efficiency_scope = f"dimension_type='project' AND dimension_value IN ({project_values})" if projects else "dimension_type IN ('all','team','project')"
     efficiency = query(f"""SELECT dimension_type, dimension_value AS entity_name,
         max(metric_value) FILTER (WHERE metric_key='throughput_per_100_story_points') AS throughput,
         max(metric_value) FILTER (WHERE metric_key='defect_rate_per_100_story_points') AS defect_rate
       FROM metric_eav WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)}
-        AND dimension_type IN ('all','team','project')
+        AND {efficiency_scope}
       GROUP BY dimension_type, dimension_value ORDER BY dimension_type, entity_name LIMIT 80""")
-    architect_efficiency = query(f"""SELECT entity_name,
+    architect_efficiency = [] if projects else query(f"""SELECT entity_name,
         max(metric_value) FILTER (WHERE metric_key='throughput_per_100_story_points') AS throughput,
         max(metric_value) FILTER (WHERE metric_key='defect_rate_per_100_story_points') AS defect_rate,
         max(metric_value) FILTER (WHERE metric_key='efficiency_rank') AS efficiency_rank
@@ -3167,7 +3902,8 @@ def meeting_cmmi_context(grain, dimension, period):
             'process_domains':process_domains,
             'target_maturity_level':target_level,
             'target_assessment_notice':'组织设定的目标等级用于过程域要求差距评估，不等同于 CMMI 认证、成熟度或能力评级。',
-            'comparison_dimension':'组织级（团队会议汇总）' if is_organization else ('交付团队' if dimension == 'team' else '项目集'),'summary':summary,
+            'comparison_dimension':('项目集范围：' + '、'.join(projects)) if projects else ('组织级（团队会议汇总）' if is_organization else ('交付团队' if dimension == 'team' else '项目集')),'summary':summary,
+            'scope_projects':projects,
             'entities':entities,'meeting_types':types,'efficiency_data':efficiency,'architect_efficiency':architect_efficiency,
             'evidence':evidence,
             'communication_evidence_available':evidence['communication_evidence_available'],
@@ -3245,7 +3981,7 @@ def update_cmmi_job(job_id, status, phase, message, **fields):
     query(f"UPDATE meeting_cmmi_assessment_jobs SET {', '.join(additions)} WHERE job_id={sql_lit(job_id)}")
 
 def run_cmmi_job(job_id):
-    rows = query(f"""SELECT j.time_grain, j.period_start, j.dimension_type, j.status,
+    rows = query(f"""SELECT j.time_grain, j.period_start, j.dimension_type, j.scope_projects, j.status,
       coalesce(b.status, '') AS batch_status
       FROM meeting_cmmi_assessment_jobs j LEFT JOIN meeting_cmmi_assessment_batches b ON b.batch_id=j.batch_id
       WHERE j.job_id={sql_lit(job_id)}""")
@@ -3254,7 +3990,8 @@ def run_cmmi_job(job_id):
     if job['status'] == 'cancelled' or job.get('batch_status') == 'cancelled': return
     try:
         update_cmmi_job(job_id, 'running', 'collecting_metrics', '正在收集会议治理指标与比较范围。', started_at='now()')
-        context = meeting_cmmi_context(job['time_grain'], job['dimension_type'], job['period_start'])
+        scope_projects = json.loads(job.get('scope_projects') or '[]') if isinstance(job.get('scope_projects'), str) else (job.get('scope_projects') or [])
+        context = meeting_cmmi_context(job['time_grain'], job['dimension_type'], job['period_start'], scope_projects)
         scope_label = '组织级会议综合与产出物治理' if context.get('evaluation_level') == 'organization' else '团队级会议治理过程域'
         update_cmmi_job(job_id, 'running', 'model_reasoning', f'默认模型正在进行{scope_label}评估。')
         result = analyze(context)
@@ -3268,8 +4005,9 @@ def run_cmmi_job(job_id):
             return
         update_cmmi_job(job_id, 'running', 'saving_snapshot', '正在保存评估快照与审计记录。', request_id=result.get('request_id') or '')
         query(f"""INSERT INTO meeting_cmmi_assessment_snapshots
-          (time_grain, period_start, dimension_type, model_name, assessment, status, request_id, source_metrics)
-          VALUES ({sql_lit(job['time_grain'])}, {sql_lit(job['period_start'])}, {sql_lit(job['dimension_type'])}, {sql_lit(model)}, {sql_lit(result['text'])},
+          (time_grain, period_start, dimension_type, scope_projects, model_name, assessment, status, request_id, source_metrics)
+          VALUES ({sql_lit(job['time_grain'])}, {sql_lit(job['period_start'])}, {sql_lit(job['dimension_type'])},
+                  {sql_lit(cmmi_project_scope(scope_projects))}::jsonb, {sql_lit(model)}, {sql_lit(result['text'])},
                   {sql_lit(result_status)}, {sql_lit(result.get('request_id') or '')}, {sql_lit(json.dumps(context, ensure_ascii=False))}::jsonb)""")
         update_cmmi_job(job_id, 'completed', 'completed', '评估已完成，新的 CMMI 快照已保存。', request_id=result.get('request_id') or '', completed_at='now()')
     except Exception as error:
@@ -3286,6 +4024,12 @@ def ensure_cmmi_worker():
         if not CMMI_WORKER_STARTED:
             threading.Thread(target=cmmi_worker, name='cmmi-assessment-worker', daemon=True).start()
             CMMI_WORKER_STARTED = True
+
+def ensure_cmmi_scope_schema():
+    """Apply the small, idempotent scope migration before local workers run."""
+    query("""ALTER TABLE meeting_cmmi_assessment_snapshots ADD COLUMN IF NOT EXISTS scope_projects jsonb NOT NULL DEFAULT '[]'::jsonb;
+      ALTER TABLE meeting_cmmi_assessment_jobs ADD COLUMN IF NOT EXISTS scope_projects jsonb NOT NULL DEFAULT '[]'::jsonb;
+      ALTER TABLE meeting_cmmi_assessment_batches ADD COLUMN IF NOT EXISTS scope_projects jsonb NOT NULL DEFAULT '[]'::jsonb;""")
 
 def recover_pending_cmmi_jobs():
     """Restore durable CMMI work interrupted by a previous process.
@@ -3319,28 +4063,30 @@ def recover_pending_cmmi_jobs():
     app.logger.info('Restored %s persisted CMMI assessment job(s) after startup.', len(rows))
     return len(rows)
 
-def enqueue_cmmi_job(grain, dimension, period, batch_id=None):
+def enqueue_cmmi_job(grain, dimension, period, batch_id=None, projects=None):
+    projects = normalize_cmmi_projects(projects)
     job_id = 'cmmi_' + uuid.uuid4().hex
     query(f"""INSERT INTO meeting_cmmi_assessment_jobs
-      (job_id, time_grain, period_start, dimension_type, batch_id, status, phase, message)
-      VALUES ({sql_lit(job_id)}, {sql_lit(grain)}, {sql_lit(period)}, {sql_lit(dimension)}, {sql_lit(batch_id) if batch_id else 'NULL'}, 'queued', 'queued', '已加入 CMMI 评估队列，等待前序任务完成。')""")
+      (job_id, time_grain, period_start, dimension_type, scope_projects, batch_id, status, phase, message)
+      VALUES ({sql_lit(job_id)}, {sql_lit(grain)}, {sql_lit(period)}, {sql_lit(dimension)}, {sql_lit(cmmi_project_scope(projects))}::jsonb, {sql_lit(batch_id) if batch_id else 'NULL'}, 'queued', 'queued', '已加入 CMMI 评估队列，等待前序任务完成。')""")
     ensure_cmmi_worker()
     CMMI_JOB_QUEUE.put(job_id)
     return job_id
 
-def enqueue_cmmi_batch(grain, dimension):
+def enqueue_cmmi_batch(grain, dimension, projects=None):
+    projects = normalize_cmmi_projects(projects)
     periods = query(f"SELECT DISTINCT period_start FROM metric_eav WHERE time_grain={sql_lit(grain)} AND dimension_type='all' ORDER BY period_start")
     if not periods: raise ValueError('当前时间粒度没有可评价的交付效能周期。')
     batch_id = 'cmmi_batch_' + uuid.uuid4().hex
     jobs = [('cmmi_' + uuid.uuid4().hex, row['period_start']) for row in periods]
     job_values = ','.join(
-        f"({sql_lit(job_id)},{sql_lit(grain)},{sql_lit(period)},{sql_lit(dimension)},'queued','queued','已加入 CMMI 评估队列，等待前序任务完成。',{sql_lit(batch_id)})"
+        f"({sql_lit(job_id)},{sql_lit(grain)},{sql_lit(period)},{sql_lit(dimension)},{sql_lit(cmmi_project_scope(projects))}::jsonb,'queued','queued','已加入 CMMI 评估队列，等待前序任务完成。',{sql_lit(batch_id)})"
         for job_id, period in jobs
     )
     query(f"""BEGIN;
-      INSERT INTO meeting_cmmi_assessment_batches (batch_id,time_grain,dimension_type,total_count,status,message)
-      VALUES ({sql_lit(batch_id)},{sql_lit(grain)},{sql_lit(dimension)},{len(jobs)},'queued','已加入全周期 CMMI 3.0 PA 初筛队列。');
-      INSERT INTO meeting_cmmi_assessment_jobs (job_id,time_grain,period_start,dimension_type,status,phase,message,batch_id)
+      INSERT INTO meeting_cmmi_assessment_batches (batch_id,time_grain,dimension_type,scope_projects,total_count,status,message)
+      VALUES ({sql_lit(batch_id)},{sql_lit(grain)},{sql_lit(dimension)},{sql_lit(cmmi_project_scope(projects))}::jsonb,{len(jobs)},'queued','已加入全周期 CMMI 3.0 PA 初筛队列。');
+      INSERT INTO meeting_cmmi_assessment_jobs (job_id,time_grain,period_start,dimension_type,scope_projects,status,phase,message,batch_id)
       VALUES {job_values};
       COMMIT;""")
     ensure_cmmi_worker()
@@ -3355,8 +4101,10 @@ def meeting_cmmi_assessment():
     period = request.args.get('period', '')
     if grain not in {'year', 'quarter', 'month'} or dimension not in {'team', 'project', 'organization'} or not period:
         return jsonify({'snapshot':None})
+    projects = normalize_cmmi_projects(request.args.getlist('project') or request.args.get('projects', '').split(','))
     rows = query(f"""SELECT model_name, assessment, status, request_id, source_metrics, created_at
       FROM meeting_cmmi_assessment_snapshots WHERE time_grain={sql_lit(grain)} AND period_start={sql_lit(period)} AND dimension_type={sql_lit(dimension)}
+        AND scope_projects={sql_lit(cmmi_project_scope(projects))}::jsonb
       ORDER BY created_at DESC LIMIT 1""")
     if rows and isinstance(rows[0].get('source_metrics'), str):
         try: rows[0]['source_metrics'] = json.loads(rows[0]['source_metrics'])
@@ -3380,7 +4128,13 @@ def meeting_cmmi_assessment_context():
     period = request.args.get('period', '')
     if grain not in {'year', 'quarter', 'month'} or dimension not in {'team', 'project', 'organization'} or not period:
         return jsonify({'error':'请先选择有效的评价范围。'}), 400
-    return jsonify({'context':meeting_cmmi_context(grain, dimension, period)})
+    projects = normalize_cmmi_projects(request.args.getlist('project') or request.args.get('projects', '').split(','))
+    context = meeting_cmmi_context(grain, dimension, period, projects) if projects else meeting_cmmi_context(grain, dimension, period)
+    return jsonify({'context':context})
+
+@app.get('/api/meetings/cmmi-assessment/projects')
+def meeting_cmmi_assessment_projects():
+    return jsonify({'projects': organization_dimension_options()['projects']})
 
 @app.get('/api/meetings/cmmi-assessment/team-detail')
 def meeting_cmmi_team_detail():
@@ -3397,17 +4151,18 @@ def refresh_meeting_cmmi_assessment():
     grain = str(payload.get('grain', 'month'))
     dimension = str(payload.get('dimension', 'team'))
     period = str(payload.get('period', ''))
+    projects = normalize_cmmi_projects(payload.get('projects'))
     if grain not in {'year', 'quarter', 'month'} or dimension not in {'team', 'project', 'organization'}:
         return jsonify({'error':'请先选择有效的时间粒度、比较维度和周期。'}), 400
     if payload.get('refresh_scope') == 'grain':
         try:
-            batch_id, total = enqueue_cmmi_batch(grain, dimension)
+            batch_id, total = enqueue_cmmi_batch(grain, dimension, projects) if projects else enqueue_cmmi_batch(grain, dimension)
             return jsonify({'batch_id':batch_id, 'status':'queued', 'total_count':total, 'message':f'已加入 {total} 个{GRAINS[grain]}周期的 CMMI 3.0 PA 初筛队列。'}), 202
         except ValueError as error:
             return jsonify({'error':str(error)}), 400
     if not period:
         return jsonify({'error':'请先选择有效的周期。'}), 400
-    job_id = enqueue_cmmi_job(grain, dimension, period)
+    job_id = enqueue_cmmi_job(grain, dimension, period, projects=projects) if projects else enqueue_cmmi_job(grain, dimension, period)
     return jsonify({'job_id':job_id, 'status':'queued', 'message':'已加入 CMMI 评估队列。'}), 202
 
 @app.get('/api/meetings/cmmi-assessment/jobs/<job_id>')
@@ -3444,8 +4199,9 @@ def latest_cmmi_assessment_batch():
     dimension = request.args.get('dimension', 'organization')
     if grain not in {'year', 'quarter', 'month'} or dimension not in {'team', 'project', 'organization'}:
         return jsonify({'batch':None})
+    projects = normalize_cmmi_projects(request.args.getlist('project') or request.args.get('projects', '').split(','))
     rows = query(f"""SELECT batch_id FROM meeting_cmmi_assessment_batches
-      WHERE time_grain={sql_lit(grain)} AND dimension_type={sql_lit(dimension)}
+      WHERE time_grain={sql_lit(grain)} AND dimension_type={sql_lit(dimension)} AND scope_projects={sql_lit(cmmi_project_scope(projects))}::jsonb
       ORDER BY created_at DESC LIMIT 1""")
     if not rows: return jsonify({'batch':None})
     return cmmi_assessment_batch(rows[0]['batch_id'])
@@ -3483,5 +4239,7 @@ def update_completed_statuses():
     return jsonify({"completed_statuses": statuses})
 
 if __name__ == "__main__":
+    ensure_cmmi_scope_schema()
     recover_pending_cmmi_jobs()
+    start_stella_schedule_dispatcher()
     app.run(host="127.0.0.1", port=int(os.getenv("PORT", "5003")), debug=False, threaded=True)
